@@ -788,6 +788,36 @@
           <div id="bgCatsMsg" style="display:none;font-size:13px;margin-top:8px;"></div>
         </div>
 
+        <!-- Object material panel (opaque vs transparent) -->
+        <div class="panel">
+          <p class="panel-title">Object Material</p>
+          <p style="color:#6b7a8f;font-size:13px;margin:0 0 12px;">
+            Choose <strong>Transparent</strong> for clear plastic or glass (for example an empty bottle)
+            filmed on a plain white backdrop. Its see-through body is measured against the backdrop and
+            blended into every synthetic background, and its box covers the whole object, not just the
+            cap and label. Set the material before <em>Process Videos</em>, or save it and use
+            <em>Re-run Background Removal</em> on frames that are already extracted.
+          </p>
+          <div class="grid" style="margin-bottom:12px;">
+            <div>
+              <label for="materialClassSelect">Class</label>
+              <select id="materialClassSelect"></select>
+            </div>
+            <div>
+              <label for="materialSelect">Material</label>
+              <select id="materialSelect">
+                <option value="opaque">Opaque</option>
+                <option value="transparent">Transparent</option>
+              </select>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="saveMaterialBtn" type="button" class="secondary">Save Material</button>
+            <button id="rematteBtn" type="button" class="secondary">Re-run Background Removal</button>
+          </div>
+          <div id="materialMsg" style="display:none;font-size:13px;margin-top:8px;"></div>
+        </div>
+
         <!-- ── Class status + review ─────────────────── -->
         <div class="panel" id="classStatusPanel">
           <p class="panel-title">Class Status</p>
@@ -802,7 +832,7 @@
             Review: <span id="reviewClassName" style="color:#147d64;"></span>
             <span id="reviewFileCount" style="font-weight:400;color:#52606d;font-size:13px;"></span>
           </p>
-          <p style="font-size:13px;color:#52606d;margin:0 0 4px;">
+          <p id="reviewHint" style="font-size:13px;color:#52606d;margin:0 0 4px;">
             Green overlay highlights the detected object in each frame.
             Confirm the mask quality looks correct before accepting.
           </p>
@@ -1109,6 +1139,7 @@
       videosInput, imagesPerVideoInput,
       saveProfileButton,
       cameraObjectDistanceInput, wantedDistanceInput,
+      document.getElementById("rematteBtn"),
     ].forEach(el => { if (el) el.disabled = isBusy; });
   }
 
@@ -1158,6 +1189,8 @@
   let _bgCategories = [];
   let _objectProfiles = {};
   const bgClassSelect = document.getElementById("bgClassSelect");
+  const materialClassSelect = document.getElementById("materialClassSelect");
+  const materialSelect = document.getElementById("materialSelect");
 
   function renderBgCategoryCheckboxes(categories, selected) {
     const div = document.getElementById("bgCategoryCheckboxes");
@@ -1196,42 +1229,110 @@
     }
   }
 
+  function fillClassSelect(select, classes) {
+    if (!select) return;
+    const prev = select.value;
+    select.innerHTML = "";
+    if (!classes.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "— no classes found —";
+      select.appendChild(opt);
+      return;
+    }
+    for (const name of classes) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      select.appendChild(opt);
+    }
+    if (prev && classes.includes(prev)) select.value = prev;
+  }
+
   async function loadObjectProfiles() {
     try {
       const r = await fetch("/object-profiles");
       _objectProfiles = await r.json();
-      if (bgClassSelect) {
-        const classesResp = await fetch("/classes");
-        const classesData = await classesResp.json();
-        const allClasses = [...new Set([
-          ...(classesData.classes || []),
-          ...Object.keys(_objectProfiles),
-        ])].sort();
-        const prev = bgClassSelect.value;
-        bgClassSelect.innerHTML = "";
-        if (!allClasses.length) {
-          const opt = document.createElement("option");
-          opt.value = "";
-          opt.textContent = "— no classes found —";
-          bgClassSelect.appendChild(opt);
-        } else {
-          for (const name of allClasses) {
-            const opt = document.createElement("option");
-            opt.value = name;
-            opt.textContent = name;
-            bgClassSelect.appendChild(opt);
-          }
-          if (prev && allClasses.includes(prev)) bgClassSelect.value = prev;
-        }
-      }
+      const classesResp = await fetch("/classes");
+      const classesData = await classesResp.json();
+      const allClasses = [...new Set([
+        ...(classesData.classes || []),
+        ...Object.keys(_objectProfiles),
+      ])].sort();
+      fillClassSelect(bgClassSelect, allClasses);
+      fillClassSelect(materialClassSelect, allClasses);
       const cls = bgClassSelect ? bgClassSelect.value : "";
       if (cls) {
         renderBgCategoryCheckboxes(_bgCategories, (_objectProfiles[cls] || {}).background_categories || []);
       }
+      syncMaterialSelect();
     } catch (err) {
       console.warn("loadObjectProfiles:", err);
     }
   }
+
+  // ── Object material (opaque / transparent) ─────────────────────
+  function classMaterial(cls) {
+    return ((_objectProfiles[cls] || {}).material) === "transparent" ? "transparent" : "opaque";
+  }
+
+  function syncMaterialSelect() {
+    if (!materialClassSelect || !materialSelect) return;
+    materialSelect.value = classMaterial(materialClassSelect.value);
+  }
+
+  function showMaterialMsg(text, ok) {
+    const msgEl = document.getElementById("materialMsg");
+    msgEl.style.cssText = `display:block;color:${ok ? "#147d64" : "#c92a2a"};font-size:13px;margin-top:8px;`;
+    msgEl.textContent = text;
+    clearTimeout(showMaterialMsg._timer);
+    showMaterialMsg._timer = setTimeout(() => { msgEl.style.display = "none"; }, 6000);
+  }
+
+  materialClassSelect.addEventListener("change", syncMaterialSelect);
+
+  document.getElementById("saveMaterialBtn").addEventListener("click", async () => {
+    const cls = materialClassSelect.value;
+    if (!cls) {
+      showMaterialMsg("Select a class first.", false);
+      return;
+    }
+    try {
+      const data = await postJson("/object-profile/material", { class_name: cls, material: materialSelect.value });
+      if (!_objectProfiles[cls]) _objectProfiles[cls] = {};
+      _objectProfiles[cls].material = data.material;
+      showMaterialMsg(
+        `Saved: ${cls} → ${data.material}. It applies at the next Process Videos or Re-run Background Removal.`,
+        true,
+      );
+      refreshPhase0Status();
+    } catch (err) {
+      showMaterialMsg(`Error: ${err.message}`, false);
+    }
+  });
+
+  document.getElementById("rematteBtn").addEventListener("click", async () => {
+    const cls = materialClassSelect.value;
+    if (!cls) {
+      showMaterialMsg("Select a class first.", false);
+      return;
+    }
+    if (classMaterial(cls) !== materialSelect.value) {
+      showMaterialMsg("Save the material first, then re-run background removal.", false);
+      return;
+    }
+    try {
+      const data = await postJson(`/phase0/rematte/${encodeURIComponent(cls)}`, {});
+      showMaterialMsg(
+        `Re-running background removal for ${data.class_name} (${data.material}). ` +
+        "Progress is shown in the log at the bottom; review and accept the class again when it finishes.",
+        true,
+      );
+      await refreshProgress();
+    } catch (err) {
+      showMaterialMsg(`Error: ${err.message}`, false);
+    }
+  });
 
   if (bgClassSelect) {
     bgClassSelect.addEventListener("change", () => {
@@ -1493,6 +1594,8 @@
     "blur_max_pct", "brightness_variation_pct", "contrast_variation_pct",
     "out_of_frame_pct", "overlap_threshold_pct", "train_pct", "val_pct", "test_pct",
     "frame_count_tolerance_pct",
+    "transparent_edge_threshold_pct", "transparent_opaque_chroma_pct", "transparent_opaque_darkness_pct",
+    "transparent_highlight_pct", "transparent_refraction_pct", "transparent_clarity_variation_pct",
   ]);
   // String fields that must be non-empty
   const NONEMPTY_KEYS = new Set(["model", "device", "name", "project", "placement_mode"]);
@@ -1606,6 +1709,12 @@
       const nameSpan = document.createElement("span");
       nameSpan.className = "class-name-text";
       nameSpan.textContent = cls;
+      if (classMaterial(cls) === "transparent") {
+        const tag = document.createElement("span");
+        tag.textContent = " · transparent";
+        tag.style.cssText = "color:#6b7a8f;font-weight:400;font-size:12px;";
+        nameSpan.appendChild(tag);
+      }
 
       const badge = document.createElement("span");
       badge.className = "status-badge";
@@ -1659,6 +1768,17 @@
 
       reviewCountEl.textContent =
         `(${data.total_files} total frames, showing ${data.pairs.length})`;
+      let hint = data.material === "transparent"
+        ? "Left: green outline = whole object (this becomes the YOLO box), orange = solid parts " +
+          "(cap, label). Right: preview on a checkerboard, where the clear body should show the " +
+          "checkerboard through it. Confirm both look correct before accepting."
+        : "Green overlay highlights the detected object in each frame. " +
+          "Confirm the mask quality looks correct before accepting.";
+      if (classMaterial(className) !== data.material) {
+        hint += ` Note: this class is now set to ${classMaterial(className)}, but these frames were ` +
+          `processed as ${data.material}. Use Re-run Background Removal in Object Material first.`;
+      }
+      document.getElementById("reviewHint").textContent = hint;
       reviewGrid.innerHTML = "";
 
       for (const pair of data.pairs) {
@@ -1704,7 +1824,9 @@
       acceptResult.className = "accept-result success";
       acceptResult.innerHTML =
         `<strong>✓ Accepted</strong> — ${data.copied_images} image(s) and ` +
-        `${data.copied_masks} mask(s) sent to Phase 1 (data/phase1/${data.class_name}/).<br>` +
+        `${data.copied_masks} mask(s)` +
+        (data.copied_transmission_maps ? ` and ${data.copied_transmission_maps} transmission map(s)` : "") +
+        ` sent to Phase 1 (data/phase1/${data.class_name}/).<br>` +
         `<small style="color:#52606d;">Report saved · ${data.report.timestamp}</small>`;
 
       await refreshPhase0Status();
@@ -1795,6 +1917,13 @@
             ${checkIcon(cls.mask_integrity_ok, false)}
             Mask integrity ${cls.mask_integrity_ok ? "OK" : `— ${cls.bad_mask_samples.join(", ")} have no object pixels`}
           </div>
+          ${cls.material === "transparent" ? `
+          <div class="check-row">
+            ${checkIcon(cls.missing_transmission_maps === 0, false)}
+            Transparent: ${cls.missing_transmission_maps === 0
+              ? "transmission map for every image"
+              : `${cls.missing_transmission_maps} image(s) missing a transmission map`}
+          </div>` : ""}
         </div>`;
       cardsEl.appendChild(card);
 

@@ -6,6 +6,9 @@ Examples:
   # Phase 0+1: extract frames + remove background + accept class
   python3 scripts/run_pipeline.py extract --videos ~/Downloads/detergent --class detergent
 
+  # Same for a clear bottle filmed on a white backdrop (see-through compositing)
+  python3 scripts/run_pipeline.py extract --videos ~/Downloads/bottle --class bottle --material transparent
+
   # Phase 2: synthesize exactly 1000 images (60/40 train/val from config.yaml)
   python3 scripts/run_pipeline.py synth --num-images 1000
 
@@ -74,16 +77,22 @@ class timed:
         print(f"=== {self.name}: {S.format_duration(dt)} ===", flush=True)
 
 
-# ── Phase 0 + 1: frames → rembg → accept ─────────────────────────────────────
+# ── Phase 0 + 1: frames → background removal → accept ───────────────────────
 
-def phase_extract(videos: Path, class_name: str, images_per_video: int) -> None:
+def phase_extract(videos: Path, class_name: str, images_per_video: int, material: str | None) -> None:
     S.ensure_dirs()
     vids = sorted(p for p in videos.rglob("*") if p.suffix.lower() in S.VIDEO_EXTENSIONS)
     if not vids:
         raise SystemExit(f"No videos found in {videos}")
 
+    if material is not None:
+        profiles = S.load_object_profiles()
+        profiles.setdefault(class_name, {})["material"] = material
+        S.save_object_profiles(profiles)
+    print(f"Class '{class_name}': material = {S.class_material(class_name)}")
+
     # Fresh workspace for this class (same as the UI's "Process Videos").
-    for d in (S.VIDEO_DIR, S.IMAGE_DIR, S.MASK_DIR, S.REMBG_DIR):
+    for d in (S.VIDEO_DIR, S.IMAGE_DIR, S.MASK_DIR, S.REMBG_DIR, S.TRANSMISSION_DIR):
         shutil.rmtree(d, ignore_errors=True)
     S.ensure_dirs()
     dst = S.VIDEO_DIR / class_name
@@ -100,11 +109,8 @@ def phase_extract(videos: Path, class_name: str, images_per_video: int) -> None:
         ])
 
     with timed("Phase 1: background removal"):
-        S.run_step("Background remove", 60, [
-            sys.executable, str(S.REMBG_SCRIPT),
-            "--input", str(S.IMAGE_DIR), "--output", str(S.REMBG_DIR),
-            "--mask-output", str(S.MASK_DIR), "--device", "cuda",
-        ])
+        # rembg for opaque classes, transparent matting for transparent ones.
+        S.remove_backgrounds_for_class(class_name, 60)
         info = S.rename_to_convention(class_name)
         print(f"Renamed: {info}")
 
@@ -195,6 +201,11 @@ def main() -> None:
         p.add_argument("--videos", type=Path, required=True, help="Folder of videos for one class")
         p.add_argument("--class", dest="class_name", required=True, help="Class name")
         p.add_argument("--images-per-video", type=int, default=None)
+        p.add_argument(
+            "--material", choices=S.transparent.MATERIALS, default=None,
+            help="Save this material for the class first (default: keep the saved one, else opaque). "
+                 "Use 'transparent' for clear plastic / glass filmed on a white backdrop.",
+        )
         if name == "all":
             p.add_argument("--num-images", type=int, default=1000)
     p = sub.add_parser("synth")
@@ -211,7 +222,7 @@ def main() -> None:
     total0 = time.perf_counter()
     if args.cmd in ("extract", "all"):
         ipv = args.images_per_video or S.get_cfg("phase0", "images_per_video", default=108)
-        phase_extract(args.videos.expanduser(), args.class_name, ipv)
+        phase_extract(args.videos.expanduser(), args.class_name, ipv, args.material)
     if args.cmd in ("synth", "all"):
         phase_synth(args.num_images)
     if args.cmd == "train":

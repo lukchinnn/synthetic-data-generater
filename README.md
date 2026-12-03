@@ -20,6 +20,7 @@ A browser-based pipeline for generating synthetic YOLO object-detection datasets
   - [Step 7 — Phase 4: Evaluation](#step-7--phase-4-evaluation)
 - [Configuration reference](#configuration-reference)
 - [Background categories](#background-categories)
+- [Transparent objects (clear bottles)](#transparent-objects-clear-bottles)
 - [Advanced: hyperparameter tuning](#advanced-hyperparameter-tuning)
 - [Pre-flight check](#pre-flight-check)
 
@@ -120,6 +121,7 @@ datagen/
 │
 ├── app/                      ← web server (do not edit unless developing)
 │   ├── server.py
+│   ├── transparent.py        ← transparent-object matting + see-through compositing
 │   └── templates/index.html
 │
 ├── bin/
@@ -139,15 +141,19 @@ datagen/
 │
 ├── tools/
 │   ├── rembg.py              ← background removal (rembg)
+│   ├── transparent_matte.py  ← background removal for transparent objects
 │   └── sam2.py               ← background removal (SAM 2, optional)
+│
+├── tests/                    ← automated tests (python3 -m pytest tests)
 │
 └── workspace/                ← all pipeline working data (auto-managed)
     ├── input/                ← Phase 0: uploaded videos land here
     ├── frames/               ← Phase 0: extracted frames
     ├── masks/                ← Phase 1: segmentation masks
     ├── cutouts/              ← Phase 1: background-removed PNG cutouts
+    ├── transmission/         ← Phase 1: transmission maps (transparent classes only)
     └── data/
-        ├── phase1/           ← accepted class images
+        ├── phase1/           ← accepted class images (+ transmission/ for transparent classes)
         ├── images/           ← YOLO dataset images (train/val/test)
         ├── labels/           ← YOLO dataset labels
         ├── sythesized_data/  ← raw synthesis output
@@ -169,6 +175,7 @@ Film 2–3 short videos (15–30 seconds each) of each object you want to detect
 - Use consistent, even lighting
 - Film against a **solid-colour background** (white, green, or black) for the best background-removal quality
 - Keep the object in frame throughout
+- Clear objects (empty plastic bottles, glass): film on a **plain white backdrop** and follow [Transparent objects](#transparent-objects-clear-bottles)
 
 **Add background images**
 
@@ -223,6 +230,10 @@ If you want distance-based object sizing for synthesis, use the **Distance Calib
 **Background categories (optional)**
 
 In the **Background Categories** panel, select a class and tick which background subfolders it is allowed to use. Leave all unticked to allow any background.
+
+**Object material (transparent objects only)**
+
+In the **Object Material** panel, set a class to **Transparent** if it is a clear object such as an empty bottle. Do this before **Process Videos**, or save it afterwards and click **Re-run Background Removal**. See [Transparent objects](#transparent-objects-clear-bottles).
 
 ---
 
@@ -303,6 +314,9 @@ All settings are editable via the **Settings** tab in the UI, or directly in `co
 |---|---|---|
 | `expected_images_per_class` | 108 | Minimum accepted images per class |
 | `min_backgrounds_per_category` | 15 | Warning threshold for background category size |
+| `transparent_edge_threshold_pct` | 6 | Transparent classes: minimum darkening of the white backdrop (%) that counts as the object's outline |
+| `transparent_opaque_chroma_pct` | 25 | Transparent classes: colourfulness (%) above which a pixel is a solid part (label, cap) |
+| `transparent_opaque_darkness_pct` | 45 | Transparent classes: transmission (%) below which a large dark area is a solid part (dark cap) |
 
 ### Phase 2 — Synthesis
 
@@ -317,6 +331,9 @@ All settings are editable via the **Settings** tab in the UI, or directly in `co
 | `blur_max_pct` | 15 | Maximum blur strength (% of image width) |
 | `brightness_variation_pct` | 10 | Brightness jitter range (±%) |
 | `contrast_variation_pct` | 20 | Contrast jitter range (±%) |
+| `transparent_highlight_pct` | 50 | Transparent classes: chance (%) of adding a soft specular streak |
+| `transparent_refraction_pct` | 1.5 | Transparent classes: maximum refraction warp of the background seen through the object (% of object width) |
+| `transparent_clarity_variation_pct` | 30 | Transparent classes: random variation (±%) of how clear the see-through body looks |
 
 ### Phase 3 — Training
 
@@ -360,6 +377,80 @@ Background categories let you restrict each class to specific background subfold
 **Rules:**
 - A class with **no categories ticked** may use any background image.
 - When multiple classes appear in the same image, the synthesiser picks from the **intersection** of their allowed categories. If the intersection is empty (conflicting restrictions), it falls back to the union.
+
+---
+
+## Transparent objects (clear bottles)
+
+A clear object, such as an empty plastic bottle, has almost no colour of its own: you see the scene through it. The normal cut-out pipeline does not handle this well. `rembg` either drops the see-through body, so the YOLO box covers only the cap and label, or keeps it as a solid patch of the white filming backdrop. Marking the class as **Transparent** switches it to a dedicated pipeline.
+
+**How it works**
+
+Each frame is described by four layers, following the transparent-object matting model of [TOM-Net](https://arxiv.org/abs/1803.04636) (without its refractive-flow estimation):
+
+| Layer | Meaning | How it is measured on a white backdrop |
+|---|---|---|
+| Silhouette `S` | Whole object shape; drives the YOLO box | The object's outline darkens the backdrop; the outline is closed and filled |
+| Opacity `O` | Solid parts: cap, label, printing | Colourful areas, plus large dark areas (thin dark outline strokes are excluded) |
+| Colour `F` | Colour of the solid parts | The original frame pixels |
+| Transmission `T` | How much light passes through the clear body, per colour channel | Frame ÷ estimated empty backdrop |
+
+The empty backdrop is estimated for every frame from the surrounding white area, so uneven lighting and lens vignetting are handled. During synthesis each object is blended into the new background instead of pasted:
+
+```
+out = (1 − S)·background + S·( O·F + (1 − O)·(T × background seen through the object + highlight) )
+```
+
+A white backdrop cannot record reflections or refraction, so synthesis adds them as randomised augmentation: a soft specular streak, a slight refraction warp of the background behind the body, and variation in clarity. See `transparent_*_pct` in [Configuration reference](#configuration-reference).
+
+**Filming checklist**
+
+- Plain white backdrop (paper sweep or light box) that fills the **whole frame** around the object.
+- Even, diffuse light. Avoid hard shadows on the backdrop: a contact shadow under the base can make the box a little taller.
+- Camera fixed on a tripod; rotate the object (a turntable works best).
+- No hands or other objects in the frame. The largest object in the frame is taken as the target.
+
+**Workflow (web UI)**
+
+1. Upload the videos as usual (one folder per class).
+2. In **Phase 0 → Object Material**, select the class, choose **Transparent** and click **Save Material**.
+3. Click **Process Videos**. Transparent classes are matted with `tools/transparent_matte.py`; all other classes still use `rembg`.
+4. Click **Review**. Each thumbnail shows the frame with the detected outline (green) and solid parts (orange) next to a preview on a checkerboard, where the clear body should show the checkerboard through it.
+5. Accept the class and continue to Phase 2 as usual.
+
+If frames were already processed as opaque, save the material and click **Re-run Background Removal**. Only that class is re-processed from its extracted frames.
+
+**Workflow (command line)**
+
+```bash
+python3 scripts/run_pipeline.py extract --videos ~/Downloads/bottle --class bottle --material transparent
+```
+
+**Tuning on new footage**
+
+Run the matting tool on a few frames with debug output to check the result before processing a whole class:
+
+```bash
+python3 tools/transparent_matte.py --input workspace/frames/bottle \
+    --output /tmp/bottle/cutouts --mask-output /tmp/bottle/masks \
+    --transmission-output /tmp/bottle/transmission --debug-output /tmp/bottle/debug
+```
+
+Each debug image shows: frame | outline + solid parts | transmission | see-through preview.
+
+| Symptom | Setting to change |
+|---|---|
+| Outline misses part of the object | Lower `transparent_edge_threshold_pct` |
+| Shadow or backdrop texture included in the outline | Raise `transparent_edge_threshold_pct` |
+| Tinted bottle body (e.g. green glass) treated as solid | Raise `transparent_opaque_chroma_pct` |
+| Pale label or cap treated as see-through | Lower `transparent_opaque_chroma_pct` |
+| Dark cap shown as see-through | Raise `transparent_opaque_darkness_pct` |
+
+**Limitations**
+
+- White or very pale label areas that touch the clear body look like the backdrop, so they may be treated as see-through. Areas fully enclosed by a coloured label are filled in correctly.
+- Real refraction is not measured. The augmentation imitates it, but straight lines behind a real bottle bend more strongly.
+- Validate on real photos of the object. A small set of labelled real images is the only reliable way to check how well the synthetic data transfers.
 
 ---
 

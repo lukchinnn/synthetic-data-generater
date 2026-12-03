@@ -15,6 +15,7 @@ env/
 workspace/frames/*
 workspace/masks/*
 workspace/cutouts/*
+workspace/transmission/*
 workspace/input/*
 workspace/data/sythesized_data/
 workspace/data/images/

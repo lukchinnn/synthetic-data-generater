@@ -23,6 +23,8 @@ import numpy as np
 import torch
 import torch.nn.functional as torch_functional
 
+import transparent
+
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BASE_DIR.parent
@@ -30,6 +32,8 @@ VIDEO_DIR = PROJECT_DIR / "workspace" / "input"
 IMAGE_DIR = PROJECT_DIR / "workspace" / "frames"
 MASK_DIR = PROJECT_DIR / "workspace" / "masks"
 REMBG_DIR = PROJECT_DIR / "workspace" / "cutouts"
+# Transparent classes only: per-frame transmission + opacity maps, mirroring REMBG_DIR.
+TRANSMISSION_DIR = PROJECT_DIR / "workspace" / transparent.TRANSMISSION_DIRNAME
 DISTRACTOR_DIR = PROJECT_DIR / "distractor"
 DISTRACTOR_CUTOUT_DIR = PROJECT_DIR / "workspace" / "cutouts_distractor"
 DISTRACTOR_MASK_DIR = PROJECT_DIR / "mask_distractor"
@@ -49,6 +53,7 @@ YOLO_DATASET_YAML = DATA_DIR / "sythesized_data.yaml"
 OBJECT_PROFILE_JSON = DATA_DIR / "object_profiles.json"
 FRAME_STRIDE_SCRIPT = PROJECT_DIR / "scripts" / "frame_stride.py"
 REMBG_SCRIPT = PROJECT_DIR / "tools" / "rembg.py"
+TRANSPARENT_SCRIPT = PROJECT_DIR / "tools" / "transparent_matte.py"
 CONFIG_PATH = PROJECT_DIR / "config.yaml"
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".move", ".avi", ".mkv", ".webm", ".m4v"}
@@ -118,6 +123,13 @@ DEFAULT_CONFIG: dict = {
     "phase1": {
         "expected_images_per_class": 108,
         "min_backgrounds_per_category": 15,
+        # Transparent classes (clear plastic / glass on a white backdrop).
+        # Minimum darkening vs the backdrop that counts as the object outline.
+        "transparent_edge_threshold_pct": 6,
+        # Colourfulness above which a pixel is a solid part (label, cap).
+        "transparent_opaque_chroma_pct": 25,
+        # Transmission below which a large dark area is a solid part (dark cap).
+        "transparent_opaque_darkness_pct": 45,
     },
     "phase2": {
         "blur_max_pct": 0,
@@ -145,6 +157,11 @@ DEFAULT_CONFIG: dict = {
         # train/val independence comes from the random split.
         "position_grid_rows": 6,
         "position_grid_cols": 6,
+        # Transparent classes: chance (%) of a specular streak, maximum
+        # refraction warp (% of object width) and see-through clarity variation (%).
+        "transparent_highlight_pct": 50,
+        "transparent_refraction_pct": 1.5,
+        "transparent_clarity_variation_pct": 30,
     },
     "phase3": {
         "batch": 4,
@@ -401,6 +418,39 @@ def save_object_profiles(profiles: dict) -> None:
     )
 
 
+def class_material(class_name: str, profiles: dict | None = None) -> str:
+    """Material of a class from its object profile ("opaque" unless set to "transparent")."""
+    if profiles is None:
+        profiles = load_object_profiles()
+    material = (profiles.get(class_name) or {}).get("material")
+    return material if material in transparent.MATERIALS else transparent.MATERIAL_OPAQUE
+
+
+def _cfg_number(section: str, key: str, default: float) -> float:
+    try:
+        return float(get_cfg(section, key, default=default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def transparent_matte_args() -> list[str]:
+    """CLI arguments for tools/transparent_matte.py taken from config.yaml (phase1)."""
+    return [
+        "--edge-threshold-pct", str(_cfg_number("phase1", "transparent_edge_threshold_pct", 6)),
+        "--opaque-chroma-pct", str(_cfg_number("phase1", "transparent_opaque_chroma_pct", 25)),
+        "--opaque-darkness-pct", str(_cfg_number("phase1", "transparent_opaque_darkness_pct", 45)),
+    ]
+
+
+def transparent_augment_params() -> transparent.AugmentParams:
+    """Compositing augmentation for transparent classes from config.yaml (phase2)."""
+    return transparent.AugmentParams.from_percent(
+        highlight_pct=_cfg_number("phase2", "transparent_highlight_pct", 50),
+        refraction_pct=_cfg_number("phase2", "transparent_refraction_pct", 1.5),
+        clarity_variation_pct=_cfg_number("phase2", "transparent_clarity_variation_pct", 30),
+    )
+
+
 def distance_sample(data: dict, key: str) -> dict | None:
     sample = data.get(key)
     if not isinstance(sample, dict):
@@ -511,6 +561,9 @@ def rename_to_convention(class_name: str) -> dict:
         new_name = f"{class_name}_{tilts[grp]}_{within + 1:03d}.png"
         plan.append((fp, new_name))
 
+    mask_class_dir = find_class_dir(MASK_DIR, class_name)
+    transmission_class_dir = find_class_dir(TRANSMISSION_DIR, class_name)
+
     for old_path, new_name in plan:
         if old_path.name == new_name:
             result["skipped"] += 1
@@ -519,7 +572,6 @@ def rename_to_convention(class_name: str) -> dict:
             continue
 
         # Locate the corresponding mask before renaming the rembg file
-        mask_class_dir = find_class_dir(MASK_DIR, class_name)
         mask_old: Path | None = None
         if mask_class_dir is not None:
             candidate = mask_class_dir / old_path.name
@@ -538,6 +590,12 @@ def rename_to_convention(class_name: str) -> dict:
             if mask_old.name != new_name:
                 mask_old.rename(mask_new)
                 result["masks"] += 1
+
+        # Transparent classes: keep the transmission map paired with its cut-out.
+        if transmission_class_dir is not None:
+            transmission_old = transmission_class_dir / old_path.name
+            if transmission_old.exists():
+                transmission_old.rename(transmission_class_dir / new_name)
 
     return result
 
@@ -566,6 +624,133 @@ def make_review_composite(img_path: Path, mask_path: Path | None) -> bytes | Non
     return buf.tobytes() if ok else None
 
 
+def workspace_transmission_path(cutout_path: Path) -> Path | None:
+    """Transmission map that belongs to a cut-out in REMBG_DIR (transparent classes)."""
+    try:
+        return TRANSMISSION_DIR / cutout_path.relative_to(REMBG_DIR)
+    except ValueError:
+        return None
+
+
+def make_transparent_review(cutout_path: Path, transmission_path: Path) -> bytes | None:
+    """JPEG bytes of the transparent review panel: outline | see-through preview."""
+    panel = transparent.review_image(cutout_path, transmission_path)
+    if panel is None:
+        return None
+    ok, buf = cv2.imencode(".jpg", panel, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    return buf.tobytes() if ok else None
+
+
+# ── Phase 1: background removal (opaque → rembg, transparent → matting) ─────
+
+def _class_frames_dir(class_name: str) -> tuple[Path, Path] | None:
+    """(frames dir, path relative to IMAGE_DIR) for a class with extracted frames."""
+    frames_dir = find_class_dir(IMAGE_DIR, class_name) if class_name else None
+    if frames_dir is None or not any(
+        p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS for p in frames_dir.iterdir()
+    ):
+        return None
+    return frames_dir, frames_dir.relative_to(IMAGE_DIR)
+
+
+def _transparent_matte_command(frames_dir: Path, rel: Path) -> list[str]:
+    return [
+        sys.executable, str(TRANSPARENT_SCRIPT),
+        "--input", str(frames_dir),
+        "--output", str(REMBG_DIR / rel),
+        "--mask-output", str(MASK_DIR / rel),
+        "--transmission-output", str(TRANSMISSION_DIR / rel),
+        *transparent_matte_args(),
+    ]
+
+
+def remove_backgrounds(names: list[str], percent: int) -> None:
+    """Phase 1 for all extracted classes: one rembg run for the opaque classes and
+    one transparent-matting run per transparent class (see app/transparent.py)."""
+    profiles = load_object_profiles()
+    transparent_names = [
+        n for n in names if class_material(n, profiles) == transparent.MATERIAL_TRANSPARENT
+    ]
+    opaque_with_frames = [
+        n for n in names if n not in transparent_names and _class_frames_dir(n) is not None
+    ]
+    # With no transparent class this is exactly the original single rembg run.
+    if opaque_with_frames or not transparent_names:
+        command = [
+            sys.executable, str(REMBG_SCRIPT),
+            "--input", str(IMAGE_DIR),
+            "--output", str(REMBG_DIR),
+            "--mask-output", str(MASK_DIR),
+            "--device", "cuda",
+        ]
+        for name in transparent_names:
+            command += ["--skip-class", name]
+        run_step("Background remove", percent, command)
+
+    for name in transparent_names:
+        located = _class_frames_dir(name)
+        if located is None:
+            append_log(f"Transparent matte: no extracted frames for '{name}', skipped.")
+            continue
+        frames_dir, rel = located
+        run_step(f"Transparent matte ({name})", percent, _transparent_matte_command(frames_dir, rel))
+
+
+def remove_backgrounds_for_class(class_name: str, percent: int) -> None:
+    """Re-run Phase 1 for one class from its extracted frames, using its material.
+
+    Previous cut-outs, masks and transmission maps of the class are replaced.
+    """
+    located = _class_frames_dir(class_name)
+    if located is None:
+        raise RuntimeError(f"No extracted frames for '{class_name}'. Run Process Videos first.")
+    frames_dir, rel = located
+    for base in (REMBG_DIR, MASK_DIR, TRANSMISSION_DIR):
+        shutil.rmtree(base / rel, ignore_errors=True)
+
+    if class_material(class_name) == transparent.MATERIAL_TRANSPARENT:
+        run_step(f"Transparent matte ({class_name})", percent, _transparent_matte_command(frames_dir, rel))
+    else:
+        run_step("Background remove", percent, [
+            sys.executable, str(REMBG_SCRIPT),
+            "--input", str(frames_dir),
+            "--output", str(REMBG_DIR / rel),
+            "--mask-output", str(MASK_DIR / rel),
+            "--device", "cuda",
+        ])
+
+
+def rerun_background_removal(class_name: str) -> None:
+    """Background job behind POST /phase0/rematte/<class>."""
+    started_at = time.perf_counter()
+    try:
+        set_job(
+            running=True, stage="Preparing", percent=5, error=None, log=[],
+            message=f"Re-running background removal for '{class_name}'",
+        )
+        set_class_status(class_name, "Processing")
+        append_log(f"Class '{class_name}': material = {class_material(class_name)}.")
+        remove_backgrounds_for_class(class_name, 20)
+        info = rename_to_convention(class_name)
+        append_log(
+            f"Renamed class '{class_name}': {info['images']} image(s), {info['masks']} mask(s)."
+        )
+        set_class_status(class_name, "In Review")
+        elapsed = format_duration(time.perf_counter() - started_at)
+        append_log(f"Total processing time: {elapsed}.")
+        set_job(
+            stage="Complete", percent=100,
+            message=f"'{class_name}' processed in {elapsed}. Review and accept it again.",
+        )
+    except Exception as exc:
+        with _class_status_lock:
+            _class_status.pop(class_name, None)
+        append_log(str(exc))
+        set_job(stage="Error", error=str(exc), message=str(exc))
+    finally:
+        set_job(running=False)
+
+
 # ── Dataset processing ────────────────────────────────────────────────────────
 
 def process_dataset(images_per_video: int) -> None:
@@ -584,6 +769,7 @@ def process_dataset(images_per_video: int) -> None:
         shutil.rmtree(IMAGE_DIR, ignore_errors=True)
         shutil.rmtree(MASK_DIR, ignore_errors=True)
         shutil.rmtree(REMBG_DIR, ignore_errors=True)
+        shutil.rmtree(TRANSMISSION_DIR, ignore_errors=True)
         ensure_dirs()
 
         # Mark all known classes as Processing
@@ -625,21 +811,10 @@ def process_dataset(images_per_video: int) -> None:
 
         set_job(stage="Frame stride", percent=55, message="Frames extracted")
 
-        run_step(
-            "Background remove",
-            60,
-            [
-                sys.executable,
-                str(REMBG_SCRIPT),
-                "--input", str(IMAGE_DIR),
-                "--output", str(REMBG_DIR),
-                "--mask-output", str(MASK_DIR),
-                "--device", "cuda",
-            ],
-        )
+        processed_classes = class_names()
+        remove_backgrounds(processed_classes, 60)
 
         # Rename all class outputs to naming convention and update statuses
-        processed_classes = class_names()
         for cls in processed_classes:
             rename_info = rename_to_convention(cls)
             append_log(
@@ -820,6 +995,48 @@ def normalize_object_mask(
     return binary
 
 
+def load_transparent_object(
+    image_path: Path,
+    transmission_path: Path,
+    device: torch.device,
+    rng: random.Random,
+    profile: dict | None,
+):
+    """Transparent counterpart of load_object.
+
+    Returns an 8-channel layer stack (colour, transmission, opacity, silhouette;
+    see app/transparent.py) cropped to the silhouette, plus its binary mask, in
+    the same container types load_object uses (numpy on CPU, torch on CUDA).
+    The same augmentations run in the same order as for opaque objects.
+    """
+    layers = transparent.read_layers(image_path, transmission_path)
+    if layers is None:
+        return None
+    silhouette = np.where(layers[..., transparent.LAYER_SILHOUETTE][..., 0] > 0, 255, 0).astype(np.uint8)
+    if cv2.findNonZero(silhouette) is None:
+        return None
+    # Brightness / contrast change the colour of the solid parts only; the
+    # transmission map is a property of the material and stays as measured.
+    color = np.clip(np.rint(layers[..., transparent.LAYER_COLOR]), 0, 255).astype(np.uint8)
+    color = adjust_object_brightness(color, silhouette, rng, profile)
+    color = apply_contrast(color, silhouette, rng)
+    layers[..., transparent.LAYER_COLOR] = color
+    # Blur (defocus) and geometry apply to every layer so the layers stay aligned.
+    layers = apply_blur(layers, np.full(silhouette.shape, 255, dtype=np.uint8), rng)
+    layers, silhouette = apply_geometric_augmentation(layers, silhouette, rng)
+    points = cv2.findNonZero(silhouette)
+    if points is None:
+        return None
+    x, y, w, h = cv2.boundingRect(points)
+    cropped_layers = np.ascontiguousarray(layers[y : y + h, x : x + w])
+    cropped_mask = np.ascontiguousarray(silhouette[y : y + h, x : x + w])
+    if device.type == "cuda":
+        layers_tensor = torch.from_numpy(cropped_layers).to(device=device).permute(2, 0, 1).contiguous()
+        mask_tensor = (torch.from_numpy(cropped_mask).to(device=device) > 0).to(torch.float32).unsqueeze(0)
+        return layers_tensor, mask_tensor
+    return cropped_layers, cropped_mask
+
+
 def load_object(
     image_path: Path,
     mask_path: Path,
@@ -827,6 +1044,11 @@ def load_object(
     rng: random.Random,
     profile: dict | None,
 ):
+    # Transparent classes store a transmission map next to each cut-out.
+    transmission_path = transparent.transmission_path_for(image_path)
+    if transmission_path.exists():
+        return load_transparent_object(image_path, transmission_path, device, rng, profile)
+
     raw_image = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
     mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
     if raw_image is None or mask is None:
@@ -1081,6 +1303,14 @@ def paste_object(
     if vis_x2 <= vis_x1 or vis_y2 <= vis_y1:
         return None
     vis_box = (vis_x1, vis_y1, vis_x2 - vis_x1, vis_y2 - vis_y1)
+
+    if transparent.is_layer_stack(object_image):
+        # Transparent object: blend so the new background shows through the body.
+        transparent.paste_layers(
+            canvas, object_image, x, y, new_w, new_h, rng, transparent_augment_params(),
+            nearest=distance_scaled_size is not None,
+        )
+        return canvas, vis_box
 
     if device.type == "cuda":
         paste_object_cuda(
@@ -1814,6 +2044,17 @@ def synthesize_dataset(images_per_class: int) -> None:
             pool_size = len(bg_pool_per_class[n])
             if cats:
                 append_log(f"  {n}: bg restricted to {cats} ({pool_size} image(s))")
+        # A class is composited as transparent when its Phase-1 data has transmission maps.
+        transparent_classes = [
+            n for n in names if transparent.transmission_path_for(sources[n][0][0]).exists()
+        ]
+        if transparent_classes:
+            augment = transparent_augment_params()
+            append_log(
+                f"Transparent classes (see-through compositing): {', '.join(transparent_classes)} | "
+                f"highlight chance {augment.highlight_chance:.0%}, refraction ≤{augment.refraction:.1%} "
+                f"of width, clarity ±{augment.clarity_variation:.0%}"
+            )
 
         kw = dict(names=names, bg_pool_per_class=bg_pool_per_class, rng=rng, device=device,
                   object_profiles=object_profiles, start_idx=start_idx, sources=sources,
@@ -1889,6 +2130,12 @@ def synthesize_dataset(images_per_class: int) -> None:
                 "brightness_variation_pct": get_cfg("phase2", "brightness_variation_pct", default=10),
                 "contrast_variation_pct": get_cfg("phase2", "contrast_variation_pct", default=20),
                 "saturation": "off (colour cues preserved)",
+            },
+            "transparent_classes": transparent_classes,
+            "transparent_augmentation": {
+                "highlight_pct": get_cfg("phase2", "transparent_highlight_pct", default=50),
+                "refraction_pct": get_cfg("phase2", "transparent_refraction_pct", default=1.5),
+                "clarity_variation_pct": get_cfg("phase2", "transparent_clarity_variation_pct", default=30),
             },
             "elapsed": total_elapsed,
         }
@@ -2115,6 +2362,25 @@ def object_profile_bg_categories():
     return jsonify({"ok": True, "class_name": class_name, "background_categories": background_categories})
 
 
+@app.post("/object-profile/material")
+def object_profile_material():
+    """Set a class's material: "opaque" (rembg cut-out) or "transparent" (see-through)."""
+    data = request.get_json(silent=True) or {}
+    class_name = secure_filename(str(data.get("class_name", ""))).strip()
+    material = str(data.get("material", "")).strip().lower()
+    if not class_name:
+        return jsonify({"error": "class_name is required."}), 400
+    if material not in transparent.MATERIALS:
+        return jsonify({"error": f"material must be one of: {', '.join(transparent.MATERIALS)}."}), 400
+    profiles = load_object_profiles()
+    profile = profiles.get(class_name, {})
+    profile["material"] = material
+    profile["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    profiles[class_name] = profile
+    save_object_profiles(profiles)
+    return jsonify({"ok": True, "class_name": class_name, "material": material})
+
+
 @app.post("/object-profiles/distance")
 def object_profiles_distance():
     data = request.get_json(silent=True) or {}
@@ -2164,6 +2430,8 @@ def object_profiles_distance():
             "background_categories": existing.get("background_categories", []),
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if "material" in existing:
+            profile["material"] = existing["material"]
         profiles[class_name] = profile
         saved.append(class_name)
     save_object_profiles(profiles)
@@ -2242,6 +2510,9 @@ def object_profile():
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     profiles = load_object_profiles()
+    existing_material = (profiles.get(class_name) or {}).get("material")
+    if existing_material is not None:
+        profile["material"] = existing_material
     profiles[class_name] = profile
     save_object_profiles(profiles)
     return jsonify({"class_name": class_name, "profile": profile, "profiles": profiles})
@@ -2275,7 +2546,8 @@ def clear():
         return jsonify({"error": "Cannot clear while a job is running."}), 409
     if YOLO_IMAGE_ALIAS_DIR.is_symlink():
         YOLO_IMAGE_ALIAS_DIR.unlink()
-    for path in (VIDEO_DIR, IMAGE_DIR, MASK_DIR, REMBG_DIR, SYNTH_IMAGE_DIR, SYNTH_LABEL_DIR, YOLO_IMAGE_ALIAS_DIR):
+    for path in (VIDEO_DIR, IMAGE_DIR, MASK_DIR, REMBG_DIR, TRANSMISSION_DIR,
+                 SYNTH_IMAGE_DIR, SYNTH_LABEL_DIR, YOLO_IMAGE_ALIAS_DIR):
         shutil.rmtree(path, ignore_errors=True)
     if YOLO_DATASET_YAML.exists():
         YOLO_DATASET_YAML.unlink()
@@ -2328,6 +2600,7 @@ def phase0_review(class_name: str):
         selected = [files[round(i * (n - 1) / (count - 1))] for i in range(count)]
 
     pairs = []
+    processed_as_transparent = False
     mask_class_dir = find_class_dir(MASK_DIR, class_name)
     for img_path in selected:
         # After rename_to_convention, mask has same name in the mask class dir
@@ -2340,7 +2613,12 @@ def phase0_review(class_name: str):
                 cands = list(mask_class_dir.glob(f"{img_path.stem}.*"))
                 mask_path = cands[0] if cands else None
 
-        data = make_review_composite(img_path, mask_path)
+        transmission_path = workspace_transmission_path(img_path)
+        if transmission_path is not None and transmission_path.exists():
+            processed_as_transparent = True
+            data = make_transparent_review(img_path, transmission_path)
+        else:
+            data = make_review_composite(img_path, mask_path)
         if data is None:
             continue
         pairs.append({
@@ -2348,7 +2626,14 @@ def phase0_review(class_name: str):
             "image_b64": base64.b64encode(data).decode("utf-8"),
         })
 
-    return jsonify({"class_name": class_name, "total_files": n, "pairs": pairs})
+    return jsonify({
+        "class_name": class_name,
+        "total_files": n,
+        "pairs": pairs,
+        # How these frames were processed (may differ from the saved material
+        # until background removal is re-run).
+        "material": transparent.MATERIAL_TRANSPARENT if processed_as_transparent else transparent.MATERIAL_OPAQUE,
+    })
 
 
 @app.post("/phase0/accept/<class_name>")
@@ -2369,6 +2654,11 @@ def phase0_accept(class_name: str):
 
     dst_images = PHASE1_DIR / class_name / "images"
     dst_masks  = PHASE1_DIR / class_name / "masks"
+    dst_transmission = PHASE1_DIR / class_name / transparent.TRANSMISSION_DIRNAME
+    # Replace the class's previous Phase-1 data so files from an earlier run
+    # (e.g. before switching material) cannot mix with this one.
+    for stale in (dst_images, dst_masks, dst_transmission):
+        shutil.rmtree(stale, ignore_errors=True)
     dst_images.mkdir(parents=True, exist_ok=True)
     dst_masks.mkdir(parents=True, exist_ok=True)
 
@@ -2376,13 +2666,26 @@ def phase0_accept(class_name: str):
         shutil.copy2(src, dst_images / src.name)
 
     mask_files: list[Path] = []
-    if mask_class_dir.exists():
+    if mask_class_dir is not None:
         mask_files = sorted(
             p for p in mask_class_dir.iterdir()
             if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
         )
         for src in mask_files:
             shutil.copy2(src, dst_masks / src.name)
+
+    # Transparent classes: transmission maps travel with their cut-outs.
+    transmission_files: list[Path] = []
+    transmission_class_dir = find_class_dir(TRANSMISSION_DIR, class_name)
+    if transmission_class_dir is not None:
+        transmission_files = sorted(
+            p for p in transmission_class_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        if transmission_files:
+            dst_transmission.mkdir(parents=True, exist_ok=True)
+        for src in transmission_files:
+            shutil.copy2(src, dst_transmission / src.name)
 
     # Count original extracted frames for the report
     img_src_dir = find_class_dir(IMAGE_DIR, class_name)
@@ -2398,6 +2701,8 @@ def phase0_accept(class_name: str):
         "frames_extracted": extracted_count,
         "frames_retained": len(img_files),
         "masks_generated": len(mask_files),
+        "material": transparent.MATERIAL_TRANSPARENT if transmission_files else transparent.MATERIAL_OPAQUE,
+        "transmission_maps": len(transmission_files),
         "frame_count_warning": snapshot_job().get("frame_count_warning"),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -2410,8 +2715,27 @@ def phase0_accept(class_name: str):
         "class_name": class_name,
         "copied_images": len(img_files),
         "copied_masks": len(mask_files),
+        "copied_transmission_maps": len(transmission_files),
         "report": report,
     })
+
+
+@app.post("/phase0/rematte/<class_name>")
+def phase0_rematte(class_name: str):
+    """Re-run background removal for one class with its current material.
+
+    Uses the frames already extracted by Process Videos, so switching a class
+    between opaque and transparent does not require re-extracting every video.
+    """
+    class_name = secure_filename(class_name)
+    if snapshot_job()["running"]:
+        return jsonify({"error": "A job is already running."}), 409
+    if _class_frames_dir(class_name) is None:
+        return jsonify({"error": f"No extracted frames for '{class_name}'. Run Process Videos first."}), 404
+    job_id = uuid.uuid4().hex
+    set_job(id=job_id, running=True, stage="Queued", percent=1, message="Job queued", error=None, log=[])
+    threading.Thread(target=rerun_background_removal, args=(class_name,), daemon=True).start()
+    return jsonify({"job_id": job_id, "class_name": class_name, "material": class_material(class_name)})
 
 
 # ── Phase 1 routes ────────────────────────────────────────────────────────────
@@ -2458,6 +2782,17 @@ def _validate_class(class_name: str) -> dict:
     ) if mask_dir.exists() else []
     total_masks = len(masks)
 
+    # Transparent classes need one transmission map per cut-out.
+    transmission_dir = PHASE1_DIR / class_name / transparent.TRANSMISSION_DIRNAME
+    transmission_names = {
+        p.name for p in transmission_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    } if transmission_dir.exists() else set()
+    is_transparent = bool(transmission_names)
+    missing_transmission = (
+        sum(1 for p in images if p.name not in transmission_names) if is_transparent else 0
+    )
+
     mask_bad: list[str] = []
     for mp in masks[:20]:
         try:
@@ -2476,7 +2811,7 @@ def _validate_class(class_name: str) -> dict:
 
     if total_images == 0 or total_masks == 0:
         overall = "error"
-    elif not convention_ok or total_images < target or mask_bad:
+    elif not convention_ok or total_images < target or mask_bad or missing_transmission:
         overall = "warn"
     else:
         overall = "ok"
@@ -2492,6 +2827,8 @@ def _validate_class(class_name: str) -> dict:
         "masks_ok": total_masks > 0,
         "mask_integrity_ok": len(mask_bad) == 0,
         "bad_mask_samples": mask_bad[:3],
+        "material": transparent.MATERIAL_TRANSPARENT if is_transparent else transparent.MATERIAL_OPAQUE,
+        "missing_transmission_maps": missing_transmission,
         "overall": overall,
         "report": report_data,
     }
@@ -2519,6 +2856,7 @@ def phase1_rename(class_name: str):
     class_name = secure_filename(class_name)
     img_dir = PHASE1_DIR / class_name / "images"
     mask_dir = PHASE1_DIR / class_name / "masks"
+    transmission_dir = PHASE1_DIR / class_name / transparent.TRANSMISSION_DIRNAME
     if not img_dir.exists():
         return jsonify({"error": f"No phase1 images for '{class_name}'."}), 404
     images = sorted(
@@ -2540,6 +2878,9 @@ def phase1_rename(class_name: str):
             if mask_src.exists():
                 mask_src.rename(mask_dir / new_name)
                 renamed_masks += 1
+            transmission_src = transmission_dir / img_path.name
+            if transmission_src.exists():
+                transmission_src.rename(transmission_dir / new_name)
             img_path.rename(img_dir / new_name)
             renamed_images += 1
     return jsonify({"ok": True, "class_name": class_name, "renamed_images": renamed_images, "renamed_masks": renamed_masks})
@@ -3167,10 +3508,15 @@ def api_health():
     info["model"] = {"path": model_rel, "exists": model_path.exists()}
 
     # Required scripts
-    for label, path in [("frame_stride.py", FRAME_STRIDE_SCRIPT), ("rembg.py", REMBG_SCRIPT)]:
+    scripts = [
+        ("frame_stride.py", FRAME_STRIDE_SCRIPT),
+        ("rembg.py", REMBG_SCRIPT),
+        ("transparent_matte.py", TRANSPARENT_SCRIPT),
+    ]
+    for label, path in scripts:
         if not path.exists():
             errors.append(f"{label} missing at {path}")
-    info["scripts_ok"] = FRAME_STRIDE_SCRIPT.exists() and REMBG_SCRIPT.exists()
+    info["scripts_ok"] = all(path.exists() for _, path in scripts)
 
     # Config split percentages
     p2 = cfg.get("phase2") or {}

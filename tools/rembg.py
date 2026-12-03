@@ -80,6 +80,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="Shrink the object alpha by this many pixels to remove background borders.",
     )
+    parser.add_argument(
+        "--skip-class",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Skip images whose class folder (parent directory) has this name. Repeatable. "
+             "Used for transparent classes, which tools/transparent_matte.py processes instead.",
+    )
     return parser.parse_args()
 
 
@@ -105,11 +113,13 @@ def providers_for_device(device: str) -> list[str] | None:
     return None
 
 
-def image_files(input_dir: Path) -> list[Path]:
+def image_files(input_dir: Path, skip_classes: frozenset[str] = frozenset()) -> list[Path]:
     return sorted(
         path
         for path in input_dir.rglob("*")
-        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+        if path.is_file()
+        and path.suffix.lower() in IMAGE_EXTENSIONS
+        and path.parent.name not in skip_classes
     )
 
 
@@ -168,9 +178,12 @@ def main() -> int:
     if not input_dir.exists():
         raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
 
-    images = image_files(input_dir)
+    skip_classes = frozenset(args.skip_class)
+    images = image_files(input_dir, skip_classes)
     if not images:
         raise RuntimeError(f"No images found in {input_dir}")
+    if skip_classes:
+        print(f"Skipping class folder(s): {', '.join(sorted(skip_classes))}", flush=True)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     mask_dir.mkdir(parents=True, exist_ok=True)
