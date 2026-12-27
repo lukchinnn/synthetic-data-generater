@@ -23,17 +23,37 @@ import server as S  # noqa: E402
 import transparent as T  # noqa: E402
 from synthetic_bottle import render_bottle  # noqa: E402
 
-NO_AUGMENT = T.AugmentParams(highlight_chance=0.0, refraction=0.0, clarity_variation=0.0)
+NO_AUGMENT = T.AugmentParams(highlight_chance=0.0, refraction=0.0, clarity_variation=0.0, edge_light=0.0)
+MODELS_READY = (
+    (Path.home() / ".u2net" / "isnet-general-use.onnx").exists()
+    and (PROJECT_DIR / "models" / "sam2.1_b.pt").exists()
+)
 
 
 def iou(a: np.ndarray, b: np.ndarray) -> float:
     return float((a & b).sum()) / max(1, int((a | b).sum()))
 
 
+def matte_bottle(shot, params: T.MatteParams | None = None) -> T.Matte:
+    """Run the measurement steps on a rendered bottle.
+
+    The segmentation models are stood in for by ground truth: the rendered
+    silhouette plays the ISNet alpha and the rendered cap plays SAM's cap mask.
+    """
+    params = params or T.MatteParams()
+    alpha = np.clip(np.rint(shot.silhouette * 255), 0, 255).astype(np.uint8)
+    silhouette = T.object_mask(alpha, params.mask_threshold)
+    backdrop, transmission = T.measure_transmission(shot.frame, silhouette)
+    printed = T.print_regions(transmission, silhouette, params)
+    cap = np.where(shot.cap, 255, 0).astype(np.uint8)
+    solid = cv2.bitwise_or(printed, cap)
+    return T.assemble_matte(alpha, silhouette, solid, backdrop, transmission)
+
+
 def save_bottle(directory: Path, name: str, **render_kwargs) -> tuple[Path, Path, Path]:
     """Matte a rendered bottle and save it in the Phase-1 layout under ``directory``."""
     shot = render_bottle(**render_kwargs)
-    matte = T.extract_matte(shot.frame)
+    matte = matte_bottle(shot)
     cutout, mask, transmission = T.matte_images(shot.frame, matte)
     paths = (
         directory / "images" / name,
@@ -46,60 +66,141 @@ def save_bottle(directory: Path, name: str, **render_kwargs) -> tuple[Path, Path
     return paths
 
 
-# ── Matting ───────────────────────────────────────────────────────────────────
+# ── Silhouette ────────────────────────────────────────────────────────────────
+
+def test_object_mask_keeps_largest_region_and_fills_holes():
+    alpha = np.zeros((100, 80), np.uint8)
+    alpha[10:90, 20:60] = 230
+    alpha[40:50, 30:50] = 40   # low-confidence hole inside the object
+    alpha[5:10, 70:75] = 255   # small separate blob
+    mask = T.object_mask(alpha, 0.5)
+    expected = np.zeros_like(alpha)
+    expected[10:90, 20:60] = 255
+    np.testing.assert_array_equal(mask, expected)
+    with pytest.raises(T.MatteError):
+        T.object_mask(np.zeros((10, 10), np.uint8), 0.5)
+
+
+def test_video_vote_removes_turntable_seen_in_few_frames():
+    bottle = np.zeros((200, 120), np.uint8)
+    bottle[20:170, 45:75] = 255
+    with_turntable = bottle.copy()
+    cv2.ellipse(with_turntable, (60, 170), (55, 20), 0, 0, 360, 255, -1)
+    frames = [bottle] * 7 + [with_turntable] * 3
+    votes = np.zeros(bottle.shape, np.uint16)
+    for mask in frames:
+        votes += mask > 0
+    gate = T.consensus_gate(votes, len(frames), margin_fraction=0.01)
+    gated = T.object_mask(with_turntable, 0.5, gate)
+    assert T.mask_iou(gated, bottle) > 0.95
+    assert T.mask_iou(with_turntable, bottle) < 0.8
+
+
+# ── Backdrop, transmission and solid parts ────────────────────────────────────
 
 @pytest.mark.parametrize("shadow", [0.0, 0.08])
-def test_matte_recovers_bottle(shadow):
+def test_transmission_is_measured_against_the_backdrop(shadow):
     shot = render_bottle(shadow=shadow)
-    matte = T.extract_matte(shot.frame)
-
-    gt_silhouette = shot.silhouette > 0.5
-    assert iou(matte.silhouette > 0.5, gt_silhouette) > 0.95
-
-    gx, gy, gw, gh = cv2.boundingRect(gt_silhouette.astype(np.uint8))
-    x, y, w, h = matte.bbox
-    assert abs(x - gx) <= 4 and abs(y - gy) <= 4 and abs(w - gw) <= 6
-    # A soft contact shadow may extend the box downwards a little.
-    assert 0 <= h - gh <= 0.03 * gh + 6
-
-    assert iou(matte.opacity > 0.5, shot.solid) > 0.9
-
-    clear_body = gt_silhouette & ~shot.solid
+    matte = matte_bottle(shot)
+    clear_body = (shot.silhouette > 0.5) & ~shot.solid
     core = cv2.erode(clear_body.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
-    error = np.abs(matte.transmission[core] - shot.transmission[core]).mean()
-    assert error < 0.02
+    assert np.abs(matte.transmission[core] - shot.transmission[core]).mean() < 0.02
 
 
-def test_matte_full_resolution_frame():
-    shot = render_bottle(width=1080, height=1920, label_shift=40, seed=3)
-    matte = T.extract_matte(shot.frame)
-    assert iou(matte.silhouette > 0.5, shot.silhouette > 0.5) > 0.95
-    assert iou(matte.opacity > 0.5, shot.solid) > 0.9
+def test_print_regions_find_the_label_but_not_the_clear_body():
+    for kwargs in ({}, {"width": 1080, "height": 1920, "label_shift": 40, "seed": 3}):
+        shot = render_bottle(**kwargs)
+        alpha = np.clip(np.rint(shot.silhouette * 255), 0, 255).astype(np.uint8)
+        silhouette = T.object_mask(alpha, 0.5)
+        _, transmission = T.measure_transmission(shot.frame, silhouette)
+        printed = T.print_regions(transmission, silhouette, T.MatteParams()) > 0
+        label = shot.solid & ~shot.cap
+        assert iou(printed & ~shot.cap, label) > 0.85
+        # Smoothing may extend a part by a few pixels; anything further out is a
+        # false detection in the clear body.
+        margin = max(3, round(0.01 * shot.frame.shape[0]))
+        near_parts = cv2.dilate(shot.solid.astype(np.uint8), np.ones((2 * margin + 1,) * 2, np.uint8)) > 0
+        clear_body = (shot.silhouette > 0.5) & ~near_parts
+        assert (printed & clear_body).sum() < 0.01 * clear_body.sum()
 
 
-def test_matte_rejects_frame_without_object():
-    blank = np.full((480, 640, 3), 240, np.uint8)
-    blank = np.clip(blank + np.random.default_rng(0).normal(0, 1.5, blank.shape), 0, 255).astype(np.uint8)
-    with pytest.raises(T.MatteError):
-        T.extract_matte(blank)
+def test_prompt_points_land_on_the_parts():
+    shot = render_bottle()
+    alpha = np.clip(np.rint(shot.silhouette * 255), 0, 255).astype(np.uint8)
+    silhouette = T.object_mask(alpha, 0.5)
+    x, y = T.cap_prompt(silhouette)
+    assert shot.cap[y, x]
+    _, transmission = T.measure_transmission(shot.frame, silhouette)
+    printed = T.print_regions(transmission, silhouette, T.MatteParams())
+    points = T.print_prompts(printed, silhouette)
+    assert points and all(printed[py, px] > 0 for px, py in points)
+    assert T.print_prompts(np.zeros_like(printed), silhouette) == []
+
+
+def test_accept_part_rejects_whole_object_and_empty_masks():
+    silhouette = np.zeros((100, 50), np.uint8)
+    silhouette[10:90, 10:40] = 255
+    cap = np.zeros_like(silhouette)
+    cap[5:20, 10:40] = 255  # partly outside the silhouette
+    accepted = T.accept_part(cap, silhouette, 0.25)
+    assert accepted is not None and accepted[5:10].max() == 0 and accepted[10:20, 10:40].min() == 255
+    assert T.accept_part(silhouette, silhouette, 0.25) is None
+    assert T.accept_part(np.zeros_like(silhouette), silhouette, 0.25) is None
+
+
+def test_matte_layers_and_box():
+    shot = render_bottle()
+    matte = matte_bottle(shot)
+    gt = shot.silhouette > 0.5
+    assert iou(matte.silhouette > 0.5, gt) > 0.97
+    gx, gy, gw, gh = cv2.boundingRect(gt.astype(np.uint8))
+    x, y, w, h = matte.bbox
+    assert abs(x - gx) <= 3 and abs(y - gy) <= 3 and abs(w - gw) <= 6 and abs(h - gh) <= 6
+    assert iou(matte.opacity > 0.5, shot.solid) > 0.85
 
 
 def test_params_from_percent():
-    params = T.MatteParams.from_percent(6, 25, 45)
-    assert params.edge_threshold == pytest.approx(0.06)
-    assert params.opaque_chroma == pytest.approx(0.25)
-    assert params.opaque_darkness == pytest.approx(0.45)
-    augment = T.AugmentParams.from_percent(150, 1.5, 30)
+    params = T.MatteParams.from_percent(50, 12, 2)
+    assert params.mask_threshold == pytest.approx(0.5)
+    assert params.print_chroma == pytest.approx(0.12)
+    assert params.print_texture == pytest.approx(0.02)
+    augment = T.AugmentParams.from_percent(150, 1.5, 30, 60)
     assert augment.highlight_chance == 1.0  # clamped
     assert augment.refraction == pytest.approx(0.015)
     assert augment.clarity_variation == pytest.approx(0.3)
+    assert augment.edge_light == pytest.approx(0.6)
+
+
+@pytest.mark.skipif(not MODELS_READY, reason="ISNet / SAM 2 weights not downloaded")
+def test_matting_tool_end_to_end(tmp_path):
+    """tools/transparent_matte.py with the real models on a short rendered clip."""
+    import subprocess
+
+    frames = tmp_path / "frames" / "bottle"
+    frames.mkdir(parents=True)
+    for i in range(6):
+        shot = render_bottle(offset_x=3 * i, label_shift=8 * i, seed=i)
+        cv2.imwrite(str(frames / f"clip_frame_{i:06d}.png"), shot.frame)
+    out = tmp_path / "out"
+    command = [
+        sys.executable, str(PROJECT_DIR / "tools" / "transparent_matte.py"),
+        "--input", str(frames), "--output", str(out / "cut"), "--mask-output", str(out / "mask"),
+        "--transmission-output", str(out / "trans"),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=900)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    assert "6 frame(s) written" in result.stdout
+    shot = render_bottle(seed=0)
+    layers = T.read_layers(out / "cut" / "clip_frame_000000.png", out / "trans" / "clip_frame_000000.png")
+    assert iou(layers[..., 7] > 0.5, shot.silhouette > 0.5) > 0.9
+    assert iou(layers[..., 6] > 0.5, shot.solid) > 0.75
 
 
 # ── File format ───────────────────────────────────────────────────────────────
 
 def test_saved_files_round_trip(tmp_path):
     shot = render_bottle()
-    matte = T.extract_matte(shot.frame)
+    matte = matte_bottle(shot)
     cutout_path, mask_path, transmission_path = save_bottle(tmp_path, "bottle.png")
 
     assert T.transmission_path_for(cutout_path) == transmission_path
@@ -193,6 +294,22 @@ def test_paste_layers_gpu_matches_cpu():
     assert np.abs(gpu_result.astype(int) - cpu_canvas.astype(int)).max() <= 1
 
 
+def test_edge_light_brightens_outlines_on_dark_backgrounds():
+    layers = np.empty((30, 30, T.LAYER_CHANNELS), np.float32)
+    layers[..., T.LAYER_COLOR] = 0
+    layers[..., T.LAYER_TRANSMISSION] = 0.95
+    layers[:, :3, T.LAYER_TRANSMISSION] = 0.4  # an outline: little light passes
+    layers[..., 6] = 0.0
+    layers[..., 7] = 1.0
+    dark = np.full((30, 30, 3), 10, np.uint8)
+    plain, lit = dark.copy(), dark.copy()
+    T.paste_layers(plain, layers, 0, 0, 30, 30, random.Random(0), NO_AUGMENT, nearest=True)
+    edge_only = T.AugmentParams(highlight_chance=0.0, refraction=0.0, clarity_variation=0.0, edge_light=0.5)
+    T.paste_layers(lit, layers, 0, 0, 30, 30, random.Random(0), edge_only, nearest=True)
+    assert lit[:, :3].mean() > plain[:, :3].mean() + 10      # outline catches light
+    assert lit[:, :3].mean() > lit[:, 10:].mean() + 10       # far more than the clear body
+
+
 def test_augmentation_is_reproducible_and_changes_the_body():
     layers = np.empty((40, 20, T.LAYER_CHANNELS), np.float32)
     layers[..., T.LAYER_COLOR] = 0
@@ -253,7 +370,7 @@ def test_load_and_paste_transparent_object(workspace):
 
     background_color = np.array((30, 120, 200), np.float32)
     canvas = np.full((720, 1280, 3), background_color.astype(np.uint8))
-    placed = S.paste_object(canvas, stack, mask, random.Random(1), [], torch.device("cpu"), None)
+    placed = S.paste_object(canvas, stack, mask, random.Random(1), [], torch.device("cpu"))
     assert placed is not None
     canvas, (vx, vy, vw, vh) = placed
     assert abs(vw / vh - sil_w / sil_h) < 0.02  # the YOLO box keeps the whole bottle's shape
@@ -291,15 +408,8 @@ def test_material_endpoint_and_profile_preservation(workspace):
     assert S.class_material("bottle") == "transparent"
     assert S.class_material("unknown") == "opaque"
 
-    # Other profile endpoints must not drop the material.
+    # The background-categories endpoint must not drop the material.
     client.post("/object-profile/bg-categories", json={"class_name": "bottle", "background_categories": ["indoor"]})
-    client.post("/object-profile", json={
-        "class_name": "bottle", "width": 100, "height": 200,
-        "camera_object_distance_cm": 40, "wanted_distance_cm": 80,
-    })
-    (S.VIDEO_DIR / "bottle").mkdir(parents=True)
-    (S.VIDEO_DIR / "bottle" / "clip.mp4").write_bytes(b"")
-    client.post("/object-profiles/distance", json={"camera_object_distance_cm": 40, "wanted_distance_cm": 80})
     profiles = json.loads(S.OBJECT_PROFILE_JSON.read_text())
     assert profiles["bottle"]["material"] == "transparent"
 
@@ -374,3 +484,42 @@ def test_rembg_skip_class_filter(tmp_path):
     result = subprocess.run(command, capture_output=True, text=True, timeout=300)
     assert result.returncode != 0
     assert "No images found" in result.stderr
+
+
+# ── Objects per image and object size ────────────────────────────────────────
+
+def test_choose_classes_count_and_balance(monkeypatch):
+    names = [f"c{i}" for i in range(9)]
+    monkeypatch.setattr(S, "_config", {"phase2": {"min_objects_per_image": 2, "max_objects_per_image": 4}})
+    rng = random.Random(0)
+    usage = {n: 0 for n in names}
+    sizes = []
+    for _ in range(900):
+        chosen = S.choose_classes(names, rng, usage)
+        sizes.append(len(chosen))
+        assert chosen == [n for n in names if n in chosen]  # keeps class order
+        for n in chosen:
+            usage[n] += 1
+    assert min(sizes) == 2 and max(sizes) == 4
+    assert max(usage.values()) - min(usage.values()) <= 1  # least-used first keeps balance
+
+
+def test_choose_classes_all_requested_draws_nothing(monkeypatch):
+    names = ["a", "b", "c"]
+    monkeypatch.setattr(S, "_config", {"phase2": {"min_objects_per_image": 5, "max_objects_per_image": 15}})
+    rng = random.Random(3)
+    state = rng.getstate()
+    assert S.choose_classes(names, rng) == names
+    assert rng.getstate() == state  # same random sequence as before the setting existed
+
+
+def test_object_size_range_controls_pasted_size(monkeypatch):
+    monkeypatch.setattr(S, "_config", {"phase2": {"object_size_min_pct": 10, "object_size_max_pct": 30}})
+    canvas = np.zeros((720, 1280, 3), np.uint8)
+    obj = np.full((1145, 360, 3), 200, np.uint8)
+    mask = np.full((1145, 360), 255, np.uint8)
+    heights = []
+    for seed in range(200):
+        placed = S.paste_object(canvas.copy(), obj, mask, random.Random(seed), [], torch.device("cpu"))
+        heights.append(placed[1][3])
+    assert 72 <= min(heights) <= 80 and 205 <= max(heights) <= 216

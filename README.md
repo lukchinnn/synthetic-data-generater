@@ -223,10 +223,6 @@ Open your browser at **http://127.0.0.1:5000**.
 
 > **Tip:** If the extracted frame count differs greatly from the target, you will see a warning banner. Adjust `images_per_video` in Settings if needed.
 
-**Distance calibration (optional)**
-
-If you want distance-based object sizing for synthesis, use the **Distance Calibration & Object Profile** tool. Enter the wanted distance range and optional object max range in centimeters. When an object max range is saved, synthesis samples a camera-to-object distance up to that range and scales the original object pixels by `object_max_range_cm / sampled_distance_cm`. This is optional — synthesis will work without it.
-
 **Background categories (optional)**
 
 In the **Background Categories** panel, select a class and tick which background subfolders it is allowed to use. Leave all unticked to allow any background.
@@ -314,9 +310,9 @@ All settings are editable via the **Settings** tab in the UI, or directly in `co
 |---|---|---|
 | `expected_images_per_class` | 108 | Minimum accepted images per class |
 | `min_backgrounds_per_category` | 15 | Warning threshold for background category size |
-| `transparent_edge_threshold_pct` | 6 | Transparent classes: minimum darkening of the white backdrop (%) that counts as the object's outline |
-| `transparent_opaque_chroma_pct` | 25 | Transparent classes: colourfulness (%) above which a pixel is a solid part (label, cap) |
-| `transparent_opaque_darkness_pct` | 45 | Transparent classes: transmission (%) below which a large dark area is a solid part (dark cap) |
+| `transparent_mask_threshold_pct` | 50 | Transparent classes: segmentation confidence (%) at which a pixel belongs to the object |
+| `transparent_print_chroma_pct` | 12 | Transparent classes: colour shift vs the backdrop (%) that marks printed / coloured areas |
+| `transparent_print_texture_pct` | 2 | Transparent classes: fine-detail strength (%) that marks printed areas such as text |
 
 ### Phase 2 — Synthesis
 
@@ -334,6 +330,7 @@ All settings are editable via the **Settings** tab in the UI, or directly in `co
 | `transparent_highlight_pct` | 50 | Transparent classes: chance (%) of adding a soft specular streak |
 | `transparent_refraction_pct` | 1.5 | Transparent classes: maximum refraction warp of the background seen through the object (% of object width) |
 | `transparent_clarity_variation_pct` | 30 | Transparent classes: random variation (±%) of how clear the see-through body looks |
+| `transparent_edge_light_pct` | 50 | Transparent classes: maximum light (%) caught by outlines and ridges, so the body stays visible on dark backgrounds |
 
 ### Phase 3 — Training
 
@@ -390,25 +387,29 @@ Each frame is described by four layers, following the transparent-object matting
 
 | Layer | Meaning | How it is measured on a white backdrop |
 |---|---|---|
-| Silhouette `S` | Whole object shape; drives the YOLO box | The object's outline darkens the backdrop; the outline is closed and filled |
-| Opacity `O` | Solid parts: cap, label, printing | Colourful areas, plus large dark areas (thin dark outline strokes are excluded) |
+| Silhouette `S` | Whole object shape; drives the YOLO box | ISNet segmentation per frame, checked against a majority vote over the same video |
+| Opacity `O` | Solid parts: cap, label, printing | Printed areas (colour shift or dense detail), plus the cap and label as whole parts from SAM 2 |
 | Colour `F` | Colour of the solid parts | The original frame pixels |
 | Transmission `T` | How much light passes through the clear body, per colour channel | Frame ÷ estimated empty backdrop |
 
-The empty backdrop is estimated for every frame from the surrounding white area, so uneven lighting and lens vignetting are handled. During synthesis each object is blended into the new background instead of pasted:
+The empty backdrop is estimated for every frame from the surrounding white area, so uneven lighting and lens vignetting are handled. Plain colour or brightness cannot find a clear bottle on a bright backdrop (its edges are faint and a white cap is white-on-white), which is why the outline and the white parts come from segmentation models. With a fixed camera and a turntable the bottle stays in place, so the majority vote over each video removes frames where the model also grabs the turntable.
+
+The models download on first use: ISNet (~180 MB, to `~/.u2net/`) and SAM 2 (~155 MB, to `models/sam2.1_b.pt`). Both run on the GPU when available; expect about 1–2 seconds per frame (much longer on CPU).
+
+During synthesis each object is blended into the new background instead of pasted:
 
 ```
 out = (1 − S)·background + S·( O·F + (1 − O)·(T × background seen through the object + highlight) )
 ```
 
-A white backdrop cannot record reflections or refraction, so synthesis adds them as randomised augmentation: a soft specular streak, a slight refraction warp of the background behind the body, and variation in clarity. See `transparent_*_pct` in [Configuration reference](#configuration-reference).
+A white backdrop records how the plastic blocks light but not how it reflects it, so without help the clear body almost vanishes on dark backgrounds. Synthesis adds the missing light as randomised augmentation: edge light on outlines and ridges, a soft specular streak, a slight refraction warp of the background behind the body, and variation in clarity. See `transparent_*_pct` in [Configuration reference](#configuration-reference).
 
 **Filming checklist**
 
 - Plain white backdrop (paper sweep or light box) that fills the **whole frame** around the object.
 - Even, diffuse light. Avoid hard shadows on the backdrop: a contact shadow under the base can make the box a little taller.
-- Camera fixed on a tripod; rotate the object (a turntable works best).
-- No hands or other objects in the frame. The largest object in the frame is taken as the target.
+- Camera fixed on a tripod; rotate the object on a turntable. The per-video vote relies on the object staying in place.
+- No hands or other objects in the frame. The largest detected object is taken as the target.
 
 **Workflow (web UI)**
 
@@ -440,15 +441,17 @@ Each debug image shows: frame | outline + solid parts | transmission | see-throu
 
 | Symptom | Setting to change |
 |---|---|
-| Outline misses part of the object | Lower `transparent_edge_threshold_pct` |
-| Shadow or backdrop texture included in the outline | Raise `transparent_edge_threshold_pct` |
-| Tinted bottle body (e.g. green glass) treated as solid | Raise `transparent_opaque_chroma_pct` |
-| Pale label or cap treated as see-through | Lower `transparent_opaque_chroma_pct` |
-| Dark cap shown as see-through | Raise `transparent_opaque_darkness_pct` |
+| Outline misses part of the object | Lower `transparent_mask_threshold_pct` |
+| Outline includes something next to the object | Raise `transparent_mask_threshold_pct` |
+| Tinted bottle body (e.g. green glass) treated as solid | Raise `transparent_print_chroma_pct` |
+| Water droplets or ridges treated as print | Raise `transparent_print_texture_pct` |
+| Parts of the label shown as see-through | Lower `transparent_print_chroma_pct` / `transparent_print_texture_pct` |
+| Object without a cap gets a solid top | Run the tool with `--no-cap` |
 
 **Limitations**
 
-- White or very pale label areas that touch the clear body look like the backdrop, so they may be treated as see-through. Areas fully enclosed by a coloured label are filled in correctly.
+- The back of the label, seen through the bottle, is treated as solid print. This is close to how the real bottle looks, but its outline can be ragged.
+- If the cap or label is missed in a frame, that part is shown as see-through. Check the review grid.
 - Real refraction is not measured. The augmentation imitates it, but straight lines behind a real bottle bend more strongly.
 - Validate on real photos of the object. A small set of labelled real images is the only reliable way to check how well the synthetic data transfers.
 

@@ -291,28 +291,6 @@
 
     .warning-banner.visible { display: block; }
 
-    /* ── Calibration tool ────────────────────── */
-    .tool-panel {
-      margin-top: 18px;
-      border-top: 1px solid #e4e7eb;
-      padding-top: 18px;
-    }
-
-    canvas {
-      display: block;
-      max-width: 100%;
-      height: auto;
-      cursor: crosshair;
-    }
-
-    .calibration-grid {
-      margin-top: 12px;
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0,1fr));
-      gap: 12px;
-      align-items: end;
-    }
-
     .stats {
       display: grid;
       grid-template-columns: repeat(4, minmax(0,1fr));
@@ -651,7 +629,7 @@
     /* ── Responsive ──────────────────────────── */
     @media (max-width: 780px) {
       .sidebar { width: 150px; }
-      .grid, .calibration-grid, .paths, .stats {
+      .grid, .paths, .stats {
         grid-template-columns: 1fr;
       }
       .grid-2 { grid-template-columns: 1fr; }
@@ -743,30 +721,7 @@
           <div id="frameCountWarning" class="warning-banner" role="alert"></div>
         </div>
 
-        <!-- Distance calibration tool -->
-        <div class="panel">
-          <p class="panel-title">Distance Calibration &amp; Object Profile</p>
-          <div class="tool-panel" style="margin-top:0;border-top:none;padding-top:0;">
-            <div class="calibration-grid">
-              <div>
-                <label for="cameraObjectDistance">Distance from camera to object (cm)</label>
-                <input id="cameraObjectDistance" type="number" min="1" step="0.1" placeholder="e.g. 40">
-              </div>
-              <div>
-                <label for="wantedDistance">Wanted distance (cm)</label>
-                <input id="wantedDistance" type="number" min="1" step="0.1" placeholder="e.g. 60">
-              </div>
-            </div>
-            <div class="actions">
-              <button id="saveProfileButton" type="button" class="secondary">Save Distance Profile</button>
-            </div>
-            <div class="stats">
-              <div class="stat">Scale: <span id="distanceScaleStats">none</span></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Background Categories panel (standalone — no calibration required) -->
+        <!-- Background Categories panel -->
         <div class="panel">
           <p class="panel-title">Background Categories</p>
           <p style="color:#6b7a8f;font-size:13px;margin:0 0 12px;">
@@ -1088,18 +1043,12 @@
   const clearButton           = document.getElementById("clearButton");
   const videosInput           = document.getElementById("videos");
   const imagesPerVideoInput   = document.getElementById("imagesPerVideo");
-  const saveProfileButton     = document.getElementById("saveProfileButton");
-  const cameraObjectDistanceInput = document.getElementById("cameraObjectDistance");
-  const wantedDistanceInput   = document.getElementById("wantedDistance");
-  const distanceScaleStatsEl  = document.getElementById("distanceScaleStats");
   const stageEl               = document.getElementById("stage");
   const percentEl             = document.getElementById("percent");
   const fillEl                = document.getElementById("fill");
   const statusEl              = document.getElementById("status");
   const logEl                 = document.getElementById("log");
   const frameCountWarning     = document.getElementById("frameCountWarning");
-
-  const profileTargetSize = 640;
 
   // ── Tab switching ──────────────────────────────────────────────
   const tabBtns   = document.querySelectorAll(".tab-btn");
@@ -1137,8 +1086,6 @@
     [
       uploadButton, startButton, synthesizeButton, clearButton,
       videosInput, imagesPerVideoInput,
-      saveProfileButton,
-      cameraObjectDistanceInput, wantedDistanceInput,
       document.getElementById("rematteBtn"),
     ].forEach(el => { if (el) el.disabled = isBusy; });
   }
@@ -1374,35 +1321,6 @@
     setTimeout(() => { msgEl.style.display = "none"; }, 4000);
   });
 
-  // ── Distance profile helpers ──────────────────────────────────
-  function readDistance(input, label) {
-    const value = Number(input.value);
-    if (!Number.isFinite(value) || value <= 0)
-      throw new Error(`Enter a valid ${label} distance in cm.`);
-    return value;
-  }
-
-  function readDistanceProfile() {
-    const cameraObjectDistance = readDistance(cameraObjectDistanceInput, "camera-to-object");
-    const wantedDistance = readDistance(wantedDistanceInput, "wanted");
-    const scale = cameraObjectDistance / wantedDistance;
-    return {
-      camera_object_distance_cm: cameraObjectDistance,
-      wanted_distance_cm: wantedDistance,
-      scale,
-      scaled_wanted_distance_cm: cameraObjectDistance / scale,
-    };
-  }
-
-  function updateDistanceScaleStats() {
-    try {
-      const profile = readDistanceProfile();
-      distanceScaleStatsEl.textContent = `${profile.scale.toFixed(3)}x, ${profile.scaled_wanted_distance_cm.toFixed(3)}cm`;
-    } catch {
-      distanceScaleStatsEl.textContent = "none";
-    }
-  }
-
   // ── Upload form ────────────────────────────────────────────────
   uploadForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1451,30 +1369,6 @@
     try {
       await postForm("/clear", new FormData());
       frameCountWarning.classList.remove("visible");
-      await refreshProgress();
-    } catch (error) {
-      statusEl.textContent = error.message;
-    }
-  });
-
-  cameraObjectDistanceInput.addEventListener("input", updateDistanceScaleStats);
-  wantedDistanceInput.addEventListener("input", updateDistanceScaleStats);
-
-  saveProfileButton.addEventListener("click", async () => {
-    try {
-      const distanceProfile = readDistanceProfile();
-      const data = await postJson("/object-profiles/distance", {
-        width: profileTargetSize,
-        height: profileTargetSize,
-        camera_object_distance_cm: distanceProfile.camera_object_distance_cm,
-        wanted_distance_cm: distanceProfile.wanted_distance_cm,
-        distance_scale: distanceProfile.scale,
-        scaled_wanted_distance_cm: distanceProfile.scaled_wanted_distance_cm,
-      });
-      _objectProfiles = data.profiles || _objectProfiles;
-      const savedClasses = data.classes || [];
-      statusEl.textContent = `Saved ${savedClasses.length} class profile(s): camera-to-object ${distanceProfile.camera_object_distance_cm}cm, wanted ${distanceProfile.wanted_distance_cm}cm, scale ${distanceProfile.scale.toFixed(3)}x`;
-      updateDistanceScaleStats();
       await refreshProgress();
     } catch (error) {
       statusEl.textContent = error.message;
@@ -1586,7 +1480,8 @@
   const POSITIVE_KEYS = new Set([
     "images_per_video", "target_frame_count", "ssim_dedup_threshold",
     "frame_count_tolerance_pct", "expected_images_per_class", "min_backgrounds_per_category",
-    "max_objects_per_image", "train_pct", "val_pct",
+    "max_objects_per_image", "min_objects_per_image", "object_size_min_pct", "object_size_max_pct",
+    "train_pct", "val_pct",
     "epochs", "batch", "imgsz", "patience", "sample_fps", "confidence_threshold",
   ]);
   // Keys that must be in range [0, 100]
@@ -1594,8 +1489,10 @@
     "blur_max_pct", "brightness_variation_pct", "contrast_variation_pct",
     "out_of_frame_pct", "overlap_threshold_pct", "train_pct", "val_pct", "test_pct",
     "frame_count_tolerance_pct",
-    "transparent_edge_threshold_pct", "transparent_opaque_chroma_pct", "transparent_opaque_darkness_pct",
+    "transparent_mask_threshold_pct", "transparent_print_chroma_pct", "transparent_print_texture_pct",
     "transparent_highlight_pct", "transparent_refraction_pct", "transparent_clarity_variation_pct",
+    "transparent_edge_light_pct",
+    "object_size_min_pct", "object_size_max_pct",
   ]);
   // String fields that must be non-empty
   const NONEMPTY_KEYS = new Set(["model", "device", "name", "project", "placement_mode"]);

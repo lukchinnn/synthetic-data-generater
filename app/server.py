@@ -124,12 +124,12 @@ DEFAULT_CONFIG: dict = {
         "expected_images_per_class": 108,
         "min_backgrounds_per_category": 15,
         # Transparent classes (clear plastic / glass on a white backdrop).
-        # Minimum darkening vs the backdrop that counts as the object outline.
-        "transparent_edge_threshold_pct": 6,
-        # Colourfulness above which a pixel is a solid part (label, cap).
-        "transparent_opaque_chroma_pct": 25,
-        # Transmission below which a large dark area is a solid part (dark cap).
-        "transparent_opaque_darkness_pct": 45,
+        # Segmentation confidence at which a pixel belongs to the object.
+        "transparent_mask_threshold_pct": 50,
+        # Colour shift vs the backdrop that marks printed / coloured areas.
+        "transparent_print_chroma_pct": 12,
+        # Fine-detail strength that marks printed areas such as text.
+        "transparent_print_texture_pct": 2,
     },
     "phase2": {
         "blur_max_pct": 0,
@@ -137,7 +137,14 @@ DEFAULT_CONFIG: dict = {
         "contrast_variation_pct": 20,
         "grid_cols": 3,
         "grid_rows": 3,
+        # Objects per image: a random count in [min, max] (capped at the number
+        # of classes); the least-used classes are picked first to stay balanced.
+        "min_objects_per_image": 1,
         "max_objects_per_image": 15,
+        # Size of each object (longest side) as % of the image height, random in
+        # [min, max].
+        "object_size_min_pct": 20,
+        "object_size_max_pct": 40,
         "out_of_frame_pct": 10,
         "output_resolution": ["640", "640"],
         "overlap_threshold_pct": 20,
@@ -158,10 +165,12 @@ DEFAULT_CONFIG: dict = {
         "position_grid_rows": 6,
         "position_grid_cols": 6,
         # Transparent classes: chance (%) of a specular streak, maximum
-        # refraction warp (% of object width) and see-through clarity variation (%).
+        # refraction warp (% of object width), see-through clarity variation (%)
+        # and maximum light caught by outlines and ridges (%).
         "transparent_highlight_pct": 50,
         "transparent_refraction_pct": 1.5,
         "transparent_clarity_variation_pct": 30,
+        "transparent_edge_light_pct": 50,
     },
     "phase3": {
         "batch": 4,
@@ -433,12 +442,59 @@ def _cfg_number(section: str, key: str, default: float) -> float:
         return float(default)
 
 
+def _cfg_bool(section: str, key: str, default: bool) -> bool:
+    """On/off setting. The Settings page saves booleans as text, so "false",
+    "no", "off" and "0" must read as off (any non-empty string is truthy)."""
+    value = get_cfg(section, key, default=default)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "no", "off", "0", "")
+    return bool(value)
+
+
+def object_size_range() -> tuple[float, float]:
+    """(min, max) object size as a fraction of the image height, from config."""
+    low = min(100.0, max(1.0, _cfg_number("phase2", "object_size_min_pct", 20)))
+    high = min(100.0, max(low, _cfg_number("phase2", "object_size_max_pct", 40)))
+    return low / 100.0, high / 100.0
+
+
+def objects_per_image_range() -> tuple[int, int]:
+    """(min, max) number of objects per synthesized image, from config."""
+    high = max(1, int(_cfg_number("phase2", "max_objects_per_image", 15)))
+    low = min(high, max(1, int(_cfg_number("phase2", "min_objects_per_image", 1))))
+    return low, high
+
+
+def choose_classes(
+    candidates: list[str],
+    rng: random.Random,
+    usage: dict[str, int] | None = None,
+) -> list[str]:
+    """Pick which classes go into one image.
+
+    The count is random within the configured range (capped at the number of
+    candidates). Classes placed least often so far come first, so every class
+    ends up in roughly the same number of images. When the range asks for every
+    candidate, all are returned without drawing from ``rng``.
+    """
+    low, high = objects_per_image_range()
+    high = min(high, len(candidates))
+    low = min(low, high)
+    if low == len(candidates):
+        return list(candidates)
+    count = rng.randint(low, high)
+    usage = usage or {}
+    order = sorted(candidates, key=lambda name: (usage.get(name, 0), rng.random()))
+    chosen = set(order[:count])
+    return [name for name in candidates if name in chosen]
+
+
 def transparent_matte_args() -> list[str]:
     """CLI arguments for tools/transparent_matte.py taken from config.yaml (phase1)."""
     return [
-        "--edge-threshold-pct", str(_cfg_number("phase1", "transparent_edge_threshold_pct", 6)),
-        "--opaque-chroma-pct", str(_cfg_number("phase1", "transparent_opaque_chroma_pct", 25)),
-        "--opaque-darkness-pct", str(_cfg_number("phase1", "transparent_opaque_darkness_pct", 45)),
+        "--mask-threshold-pct", str(_cfg_number("phase1", "transparent_mask_threshold_pct", 50)),
+        "--print-chroma-pct", str(_cfg_number("phase1", "transparent_print_chroma_pct", 12)),
+        "--print-texture-pct", str(_cfg_number("phase1", "transparent_print_texture_pct", 2)),
     ]
 
 
@@ -448,36 +504,8 @@ def transparent_augment_params() -> transparent.AugmentParams:
         highlight_pct=_cfg_number("phase2", "transparent_highlight_pct", 50),
         refraction_pct=_cfg_number("phase2", "transparent_refraction_pct", 1.5),
         clarity_variation_pct=_cfg_number("phase2", "transparent_clarity_variation_pct", 30),
+        edge_light_pct=_cfg_number("phase2", "transparent_edge_light_pct", 50),
     )
-
-
-def distance_sample(data: dict, key: str) -> dict | None:
-    sample = data.get(key)
-    if not isinstance(sample, dict):
-        return None
-    try:
-        distance_cm = float(sample.get("distance_cm", 0))
-        width = int(round(float(sample.get("width", 0))))
-        height = int(round(float(sample.get("height", 0))))
-        brightness = float(sample.get("brightness", 0))
-        source_width = int(round(float(sample.get("source_width", 0))))
-        source_height = int(round(float(sample.get("source_height", 0))))
-        bbox_x = int(round(float(sample.get("bbox_x", 0))))
-        bbox_y = int(round(float(sample.get("bbox_y", 0))))
-    except (TypeError, ValueError):
-        return None
-    if distance_cm <= 0 or width <= 1 or height <= 1:
-        return None
-    return {
-        "distance_cm": round(distance_cm, 3),
-        "width": width,
-        "height": height,
-        "brightness": round(max(0.0, min(1.0, brightness)), 6),
-        "source_width": source_width,
-        "source_height": source_height,
-        "bbox_x": bbox_x,
-        "bbox_y": bbox_y,
-    }
 
 
 def format_duration(seconds: float) -> str:
@@ -1115,93 +1143,6 @@ def object_shape(object_image) -> tuple[int, int]:
     return object_image.shape[:2]
 
 
-def distance_scale_bounds(size_profile: dict | None) -> tuple[float, float] | None:
-    """Return (min_scale, max_scale) for a profile's distance sweep, or None.
-
-    The scale factor moves the object between its smallest (far) and largest
-    (close) on-canvas size. max_scale is always 1.0; min_scale is the
-    camera/wanted distance ratio (e.g. 35cm/210cm = 0.167)."""
-    if not size_profile:
-        return None
-    try:
-        d = float(size_profile.get("camera_object_distance_cm", 0) or 0)
-        w = float(size_profile.get("wanted_distance_cm", 0) or 0)
-        distance_scale = d / w
-    except (TypeError, ValueError, ZeroDivisionError):
-        return None
-    if distance_scale <= 0:
-        return None
-    return tuple(sorted((1.0, distance_scale)))  # (min_scale, max_scale)
-
-
-def distance_scaled_object_size(
-    obj_w: int,
-    obj_h: int,
-    video_width: int,
-    video_height: int,
-    size_profile: dict | None,
-    rng: random.Random,
-    forced_scale: float | None = None,
-) -> tuple[int, int] | None:
-    if not size_profile:
-        return None
-
-    # Step 1: Calculate the minimum pixel boundaries from the current
-    # video/background resolution and the original object dimensions.
-    if video_width <= 0 or video_height <= 0 or obj_w <= 0 or obj_h <= 0:
-        return None
-    smallest_w = (1280 / video_width) * obj_w
-    smallest_h = (720 / video_height) * obj_h
-
-    # Step 2: Calculate maximum boundaries using the requested distance scale.
-    try:
-        distance_from_camera_to_object_cm = float(size_profile.get("camera_object_distance_cm", 0) or 0)
-        wanted_distance_cm = float(size_profile.get("wanted_distance_cm", 0) or 0)
-        distance_scale = distance_from_camera_to_object_cm / wanted_distance_cm
-    except (TypeError, ValueError, ZeroDivisionError):
-        distance_scale = 0.0
-    if distance_scale > 0:
-        # Step 3: Pick one scale factor so width and height move together
-        # from the smallest object size to the largest object size. During a
-        # systematic sweep `forced_scale` pins this to an exact step; otherwise
-        # it is sampled at random within the range.
-        min_scale, max_scale = sorted((1.0, distance_scale))
-        if forced_scale is not None:
-            sampled_scale = max(min_scale, min(max_scale, forced_scale))
-        else:
-            sampled_scale = rng.uniform(min_scale, max_scale)
-        new_w = int(round(smallest_w * sampled_scale))
-        new_h = int(round(smallest_h * sampled_scale))
-        fit_scale = min(1.0, video_width / max(1, new_w), video_height / max(1, new_h))
-        if fit_scale < 1.0:
-            new_w = int(round(new_w * fit_scale))
-            new_h = int(round(new_h * fit_scale))
-        return max(2, new_w), max(2, new_h)
-
-    try:
-        max_range_cm = float(size_profile.get("object_max_range_cm", 0) or 0)
-    except (TypeError, ValueError):
-        return None
-    if max_range_cm <= 0:
-        return None
-
-    try:
-        min_distance_cm = float(size_profile.get("min_distance_cm", 0) or 0)
-    except (TypeError, ValueError):
-        min_distance_cm = 0.0
-    if min_distance_cm <= 0:
-        close_sample = size_profile.get("close_sample") or {}
-        try:
-            min_distance_cm = float(close_sample.get("distance_cm", max_range_cm))
-        except (TypeError, ValueError):
-            min_distance_cm = max_range_cm
-
-    min_distance_cm = max(1.0, min(min_distance_cm, max_range_cm))
-    sampled_distance_cm = rng.uniform(min_distance_cm, max_range_cm)
-    scale = max_range_cm / sampled_distance_cm
-    return max(2, round(obj_w * scale)), max(2, round(obj_h * scale))
-
-
 def canvas_to_image(canvas) -> np.ndarray:
     if isinstance(canvas, torch.Tensor):
         return canvas.permute(1, 2, 0).clamp(0, 255).to(torch.uint8).cpu().numpy()
@@ -1215,40 +1156,24 @@ def paste_object(
     rng: random.Random,
     occupied_boxes: list[tuple[int, int, int, int]],
     device: torch.device,
-    size_profile: dict | None,
     grid_cell: tuple[int, int, int, int] | None = None,
     out_of_frame_pct: float = 0.0,
     overlap_threshold_pct: float = 0,
     max_attempts: int = 100,
-    forced_scale: float | None = None,
     position_cells: list[tuple[int, int, int, int]] | None = None,
 ) -> tuple[any, tuple[int, int, int, int]] | None:
     canvas_h, canvas_w = canvas_shape(canvas)
     obj_h, obj_w = object_shape(object_image)
-    min_side = max(24, int(canvas_w * 0.12))
-    max_side = max(min_side, int(canvas_w * 0.24))
+    size_low, size_high = object_size_range()
+    min_side = max(8, int(round(canvas_h * size_low)))
+    max_side = max(min_side, int(round(canvas_h * size_high)))
 
     placed = None
     for _ in range(max_attempts):
-        distance_scaled_size = distance_scaled_object_size(
-            obj_w, obj_h, canvas_w, canvas_h, size_profile, rng, forced_scale,
-        )
-        if distance_scaled_size is not None:
-            new_w, new_h = distance_scaled_size
-            new_w = min(canvas_w, new_w)
-            new_h = min(canvas_h, new_h)
-        elif size_profile:
-            min_w = max(2, int(size_profile.get("min_width", size_profile.get("width", obj_w))))
-            max_w = max(min_w, int(size_profile.get("max_width", size_profile.get("width", obj_w))))
-            min_h = max(2, int(size_profile.get("min_height", size_profile.get("height", obj_h))))
-            max_h = max(min_h, int(size_profile.get("max_height", size_profile.get("height", obj_h))))
-            new_w = min(canvas_w, rng.randint(min_w, max_w))
-            new_h = min(canvas_h, rng.randint(min_h, max_h))
-        else:
-            target_side = rng.randint(min_side, max_side)
-            scale = target_side / max(obj_w, obj_h)
-            new_w = max(2, min(canvas_w, int(obj_w * scale)))
-            new_h = max(2, min(canvas_h, int(obj_h * scale)))
+        target_side = rng.randint(min_side, max_side)
+        scale = target_side / max(obj_w, obj_h)
+        new_w = max(2, min(canvas_w, int(obj_w * scale)))
+        new_h = max(2, min(canvas_h, int(obj_h * scale)))
 
         if position_cells:
             # Aim the object's CENTRE at a point inside one of the allowed cells
@@ -1308,20 +1233,15 @@ def paste_object(
         # Transparent object: blend so the new background shows through the body.
         transparent.paste_layers(
             canvas, object_image, x, y, new_w, new_h, rng, transparent_augment_params(),
-            nearest=distance_scaled_size is not None,
         )
         return canvas, vis_box
 
     if device.type == "cuda":
-        paste_object_cuda(
-            canvas, object_image, object_mask, x, y, new_w, new_h, device,
-            copy_pixels=distance_scaled_size is not None,
-        )
+        paste_object_cuda(canvas, object_image, object_mask, x, y, new_w, new_h, device)
     else:
         src_x, src_y = max(0, -x), max(0, -y)
         paste_w, paste_h = vis_x2 - vis_x1, vis_y2 - vis_y1
-        interpolation = cv2.INTER_NEAREST if distance_scaled_size is not None else cv2.INTER_AREA
-        obj_r = cv2.resize(object_image, (new_w, new_h), interpolation=interpolation)
+        obj_r = cv2.resize(object_image, (new_w, new_h), interpolation=cv2.INTER_AREA)
         msk_r = cv2.resize(object_mask,  (new_w, new_h), interpolation=cv2.INTER_NEAREST)
         obj_crop = obj_r[src_y:src_y + paste_h, src_x:src_x + paste_w]
         msk_crop = msk_r[src_y:src_y + paste_h, src_x:src_x + paste_w]
@@ -1648,9 +1568,14 @@ def synthesize_split(
     class_steps: dict[str, int] | None = None,
     scale_min: float = 0.166667,
     scale_max: float = 1.0,
+    class_counts: dict[str, int] | None = None,
 ) -> int:
+    """Synthesize ``count`` images. ``class_counts`` (optional) is updated in place
+    with how many saved images contain each class."""
     if sources is None:
         sources = _build_sources(names)
+    if class_counts is None:
+        class_counts = {}
 
     # Shared background pool: intersection of every class's allowed pool.
     # A class with no restriction contributes the full set, so the result is
@@ -1691,7 +1616,7 @@ def synthesize_split(
         background = cv2.imread(str(background_path), cv2.IMREAD_COLOR)
         if background is None:
             continue
-        if get_cfg("phase2", "bg_hsv_jitter", default=True):
+        if _cfg_bool("phase2", "bg_hsv_jitter", True):
             background = jitter_background_hsv(background, rng)
         # Hard-negative distractors are pasted onto the BACKGROUND first; the real
         # target objects are then placed on top (below), so distractors can sit
@@ -1739,27 +1664,22 @@ def synthesize_split(
             scale_idx = saved
             pos_idx = 0
 
-        # Per-class forced scale for this image. Each class walks its OWN pixel
-        # range (close→far) over its own number of steps; once scale_idx passes
-        # a class's last step it has finished sweeping and simply isn't placed in
-        # this (or any later) image. forced=None → class not present this image.
-        def _forced_scale_for(name: str) -> float | None:
-            steps = (class_steps or {}).get(name, scale_steps or 1)
-            if scale_idx >= steps:
-                return None  # class exhausted its range — drop out
-            if steps <= 1:
-                return scale_max
-            return scale_max - (scale_idx / (steps - 1)) * (scale_max - scale_min)
+        # Each class has its own number of sweep steps; once scale_idx passes a
+        # class's last step it simply isn't placed in this (or any later) image.
+        def _in_sweep(name: str) -> bool:
+            return scale_idx < (class_steps or {}).get(name, scale_steps or 1)
 
-        present_classes = [n for n in names if _forced_scale_for(n) is not None]
+        present_classes = [n for n in names if _in_sweep(n)]
+        # Objects per image: a random subset, least-used classes first.
+        image_classes = choose_classes(present_classes, rng, class_counts)
 
         labels: list[str] = []
+        placed_classes: list[str] = []
         occupied_boxes: list[tuple[int, int, int, int]] = []
 
         for obj_idx, class_name in enumerate(names):
-            forced_scale = _forced_scale_for(class_name)
-            if forced_scale is None:
-                continue  # this class has finished its sweep — skip it
+            if class_name not in image_classes:
+                continue  # finished its sweep, or not picked for this image
             class_id     = names.index(class_name)
             object_pair  = rng.choice(sources[class_name])
             object_profile = object_profiles.get(class_name)
@@ -1775,8 +1695,7 @@ def synthesize_split(
             )
             pasted = paste_object(
                 canvas, loaded[0], loaded[1], rng, occupied_boxes, device,
-                object_profile, grid_cell, out_of_frame, 0,
-                forced_scale=forced_scale, position_cells=obj_position_cells,
+                grid_cell, out_of_frame, 0, position_cells=obj_position_cells,
             )
             if pasted is None:
                 continue
@@ -1784,14 +1703,17 @@ def synthesize_split(
             occupied_boxes.append((vx, vy, vw, vh))
             ch, cw = canvas_shape(canvas)
             labels.append(f"{class_id} {(vx + vw/2)/cw:.6f} {(vy + vh/2)/ch:.6f} {vw/cw:.6f} {vh/ch:.6f}")
+            placed_classes.append(class_name)
 
-        # Keep only fully-populated images: every class that should appear at this
-        # scale step must have placed successfully (retry otherwise).
-        if not labels or len(labels) != len(present_classes):
+        # Keep only fully-populated images: every class picked for this image
+        # must have placed successfully (retry otherwise).
+        if not labels or len(labels) != len(image_classes):
             continue
 
         cv2.imwrite(str(image_output / f"{stem}.jpg"), canvas_to_image(canvas))
         (label_output / f"{stem}.txt").write_text("\n".join(labels) + "\n", encoding="utf-8")
+        for class_name in placed_classes:
+            class_counts[class_name] = class_counts.get(class_name, 0) + 1
         saved += 1
         if new_count > 0:
             pct = progress_start + round((progress_end - progress_start) * (saved - start_idx) / new_count)
@@ -1818,14 +1740,12 @@ def synthesize_extra(
     device: torch.device,
     object_profile: dict | None,
     sources: dict,
-    scale_min: float,
-    scale_max: float,
     progress_start: int,
     progress_end: int,
 ) -> int:
     """Upsample one under-represented class with EXTRA, distinct images (never
     duplicated files). Each image is a fresh solo composite: random background,
-    random free position, a random scale within the class's range, plus the
+    random free position, a random size within the configured range, plus the
     object augmentation pipeline (brightness/contrast/blur + flip/rotation). The
     pixel content differs every time, so balancing class counts this way adds no
     memorisation/overfitting that copying files would. Returns the next free
@@ -1849,7 +1769,7 @@ def synthesize_extra(
         background = cv2.imread(str(rng.choice(bg_pool)), cv2.IMREAD_COLOR)
         if background is None:
             continue
-        if get_cfg("phase2", "bg_hsv_jitter", default=True):
+        if _cfg_bool("phase2", "bg_hsv_jitter", True):
             background = jitter_background_hsv(background, rng)
         # Distractors on the background first, real object pasted on top (below).
         paste_distractors_preview(background, rng)
@@ -1858,11 +1778,7 @@ def synthesize_extra(
         loaded = load_object(*object_pair, device, rng, object_profile)
         if loaded is None:
             continue
-        forced_scale = rng.uniform(scale_min, scale_max)
-        pasted = paste_object(
-            canvas, loaded[0], loaded[1], rng, [], device,
-            object_profile, None, out_of_frame, 0, forced_scale=forced_scale,
-        )
+        pasted = paste_object(canvas, loaded[0], loaded[1], rng, [], device, None, out_of_frame, 0)
         if pasted is None:
             continue
         canvas, (vx, vy, vw, vh) = pasted
@@ -2053,7 +1969,7 @@ def synthesize_dataset(images_per_class: int) -> None:
             append_log(
                 f"Transparent classes (see-through compositing): {', '.join(transparent_classes)} | "
                 f"highlight chance {augment.highlight_chance:.0%}, refraction ≤{augment.refraction:.1%} "
-                f"of width, clarity ±{augment.clarity_variation:.0%}"
+                f"of width, clarity ±{augment.clarity_variation:.0%}, edge light ≤{augment.edge_light:.0%}"
             )
 
         kw = dict(names=names, bg_pool_per_class=bg_pool_per_class, rng=rng, device=device,
@@ -2062,20 +1978,28 @@ def synthesize_dataset(images_per_class: int) -> None:
                   scale_steps=scale_steps, class_steps=class_steps,
                   scale_min=scale_min, scale_max=scale_max)
 
+        min_objects, max_objects = objects_per_image_range()
+        size_low, size_high = object_size_range()
+        append_log(
+            f"Objects per image: {min_objects}–{min(max_objects, len(names))} | "
+            f"object size: {size_low:.0%}–{size_high:.0%} of image height"
+        )
+
         t0 = time.perf_counter()
+        pool_counts: dict[str, int] = {n: 0 for n in names}
         pool_saved = synthesize_split("train", pool_count, progress_start=10, progress_end=70,
-                                      position_cells_logical=all_cells_logical, **kw)
+                                      position_cells_logical=all_cells_logical,
+                                      class_counts=pool_counts, **kw)
         append_log(f"Pool: {pool_saved} image(s) in {format_duration(time.perf_counter() - t0)}.")
 
         # Balance class counts: the per-class sweep leaves smaller objects under-
         # represented (they drop out earlier). Generate EXTRA distinct images for
         # each minority class — never duplicating files — until every class
         # appears in the same number of images as the majority class.
-        class_counts = {
-            n: min(class_steps[n], scale_steps) * len(all_cells_logical) for n in names
-        }
+        # Images each class actually appears in (classes are a random subset per image).
+        class_counts = dict(pool_counts)
         balanced_counts = dict(class_counts)
-        if get_cfg("phase2", "balance_classes", default=True) and start_idx == 0:
+        if _cfg_bool("phase2", "balance_classes", True) and start_idx == 0:
             target = max(class_counts.values())
             deficits = {n: target - class_counts[n] for n in names if target - class_counts[n] > 0}
             total_deficit = sum(deficits.values())
@@ -2093,7 +2017,7 @@ def synthesize_dataset(images_per_class: int) -> None:
                     next_idx = synthesize_extra(
                         "train", n, names.index(n), deficit, next_idx,
                         bg_pool_per_class[n], rng, device, object_profiles.get(n),
-                        sources, scale_min, scale_max, progress_start=p0, progress_end=p1,
+                        sources, progress_start=p0, progress_end=p1,
                     )
                     balanced_counts[n] = target
                     done += deficit
@@ -2118,7 +2042,8 @@ def synthesize_dataset(images_per_class: int) -> None:
             "validate_count": val_saved,
             "test_count": test_saved,
             "placement_mode": placement_mode,
-            "max_objects_per_image": len(names),
+            "objects_per_image": [min_objects, min(max_objects, len(names))],
+            "object_size_pct_of_height": [round(size_low * 100, 1), round(size_high * 100, 1)],
             "class_reference_px": class_ref_px,
             "class_scale_steps": class_steps,
             "class_image_counts": class_counts,
@@ -2136,6 +2061,7 @@ def synthesize_dataset(images_per_class: int) -> None:
                 "highlight_pct": get_cfg("phase2", "transparent_highlight_pct", default=50),
                 "refraction_pct": get_cfg("phase2", "transparent_refraction_pct", default=1.5),
                 "clarity_variation_pct": get_cfg("phase2", "transparent_clarity_variation_pct", default=30),
+                "edge_light_pct": get_cfg("phase2", "transparent_edge_light_pct", default=50),
             },
             "elapsed": total_elapsed,
         }
@@ -2274,7 +2200,7 @@ def phase2_preview():
         background = cv2.imread(str(rng.choice(preview_bg_pool)), cv2.IMREAD_COLOR)
         if background is None:
             return jsonify({"error": "Could not read background image."}), 500
-        if get_cfg("phase2", "bg_hsv_jitter", default=True):
+        if _cfg_bool("phase2", "bg_hsv_jitter", True):
             background = jitter_background_hsv(background, rng)
         # Distractors on the background first, target objects on top — identical
         # to the real synthesis pipeline so the preview reflects the dataset.
@@ -2294,7 +2220,8 @@ def phase2_preview():
             grid_cells = cells
 
         occupied_boxes: list[tuple[int, int, int, int]] = []
-        for obj_idx, class_name in enumerate(names):
+        preview_classes = choose_classes(names, rng)
+        for obj_idx, class_name in enumerate(preview_classes):
             object_pair = rng.choice(sources[class_name])
             loaded = load_object(*object_pair, device, rng, object_profiles.get(class_name))
             if loaded is None:
@@ -2302,14 +2229,14 @@ def phase2_preview():
             grid_cell = grid_cells[obj_idx % len(grid_cells)] if grid_cells else None
             pasted = paste_object(
                 canvas, loaded[0], loaded[1], rng, occupied_boxes, device,
-                object_profiles.get(class_name), grid_cell, out_of_frame, 0,
+                grid_cell, out_of_frame, 0,
             )
             if pasted is None:
                 continue
             canvas, vis_box = pasted
             occupied_boxes.append(vis_box)
 
-        if len(occupied_boxes) != len(names):
+        if len(occupied_boxes) != len(preview_classes):
             return jsonify({"error": "Could not place one object for every class without overlap. Try smaller object sizes or grid placement."}), 500
         preview_img = canvas_to_image(canvas)
         ok, buf = cv2.imencode(".jpg", preview_img, [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -2379,143 +2306,6 @@ def object_profile_material():
     profiles[class_name] = profile
     save_object_profiles(profiles)
     return jsonify({"ok": True, "class_name": class_name, "material": material})
-
-
-@app.post("/object-profiles/distance")
-def object_profiles_distance():
-    data = request.get_json(silent=True) or {}
-    names = uploaded_class_names() or class_names()
-    if not names:
-        return jsonify({"error": "Upload a class folder before saving the distance profile."}), 400
-    try:
-        camera_object_distance_cm = float(data.get("camera_object_distance_cm", 0))
-        wanted_distance_cm = float(data.get("wanted_distance_cm", 0))
-    except (TypeError, ValueError):
-        camera_object_distance_cm = wanted_distance_cm = 0.0
-    if camera_object_distance_cm <= 0 or wanted_distance_cm <= 0:
-        return jsonify({"error": "Enter distance from camera to object and wanted distance in cm."}), 400
-    distance_scale = camera_object_distance_cm / wanted_distance_cm
-    try:
-        width = int(round(float(data.get("width", 640))))
-        height = int(round(float(data.get("height", 640))))
-    except (TypeError, ValueError):
-        width = height = 640
-    width = max(2, width)
-    height = max(2, height)
-
-    profiles = load_object_profiles()
-    saved: list[str] = []
-    for class_name in names:
-        existing = profiles.get(class_name, {})
-        profile = {
-            "width": width, "height": height,
-            "min_width": width, "max_width": width,
-            "min_height": height, "max_height": height,
-            "bbox_x": int(existing.get("bbox_x", 0) or 0),
-            "bbox_y": int(existing.get("bbox_y", 0) or 0),
-            "source_width": int(existing.get("source_width", 0) or 0),
-            "source_height": int(existing.get("source_height", 0) or 0),
-            "target_width": int(existing.get("target_width", width) or width),
-            "target_height": int(existing.get("target_height", height) or height),
-            "close_sample": existing.get("close_sample"),
-            "far_sample": existing.get("far_sample"),
-            "camera_object_distance_cm": round(camera_object_distance_cm, 3),
-            "wanted_distance_cm": round(wanted_distance_cm, 3),
-            "distance_scale": round(distance_scale, 6),
-            "scaled_wanted_distance_cm": round(camera_object_distance_cm / distance_scale, 3),
-            "min_distance_cm": existing.get("min_distance_cm"),
-            "max_distance_cm": existing.get("max_distance_cm"),
-            "object_max_range_cm": existing.get("object_max_range_cm"),
-            "brightness": existing.get("brightness", 0.0),
-            "background_categories": existing.get("background_categories", []),
-            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        if "material" in existing:
-            profile["material"] = existing["material"]
-        profiles[class_name] = profile
-        saved.append(class_name)
-    save_object_profiles(profiles)
-    return jsonify({"classes": saved, "distance_scale": round(distance_scale, 6), "profiles": profiles})
-
-
-@app.post("/object-profile")
-def object_profile():
-    data = request.get_json(silent=True) or {}
-    class_name = secure_filename(str(data.get("class_name", ""))).strip()
-    try:
-        width = int(round(float(data.get("width", 0))))
-        height = int(round(float(data.get("height", 0))))
-    except Exception:
-        width = height = 0
-    try:
-        source_width  = int(round(float(data.get("source_width", 0))))
-        source_height = int(round(float(data.get("source_height", 0))))
-        target_width  = int(round(float(data.get("target_width", 640))))
-        target_height = int(round(float(data.get("target_height", 640))))
-        bbox_x = int(round(float(data.get("bbox_x", 0))))
-        bbox_y = int(round(float(data.get("bbox_y", 0))))
-    except Exception:
-        source_width = source_height = 0
-        target_width = target_height = 640
-        bbox_x = bbox_y = 0
-    if not class_name:
-        return jsonify({"error": "Select a class before saving the object profile."}), 400
-    if width <= 1 or height <= 1:
-        return jsonify({"error": "Enter a valid object profile size before saving."}), 400
-    try:
-        brightness = float(data.get("brightness", 0))
-    except (TypeError, ValueError):
-        brightness = 0.0
-    raw_cats = data.get("background_categories")
-    background_categories = (
-        [str(c) for c in raw_cats if c]
-        if isinstance(raw_cats, list)
-        else []
-    )
-    close_sample = distance_sample(data, "close_sample")
-    far_sample   = distance_sample(data, "far_sample")
-    try:
-        camera_object_distance_cm = float(data.get("camera_object_distance_cm", 0))
-        wanted_distance_cm = float(data.get("wanted_distance_cm", 0))
-        min_distance_cm    = float(data.get("min_distance_cm", 0))
-        max_distance_cm    = float(data.get("max_distance_cm", 0))
-        object_max_range_cm = float(data.get("object_max_range_cm", max_distance_cm))
-        min_width  = int(round(float(data.get("min_width",  width))))
-        max_width  = int(round(float(data.get("max_width",  width))))
-        min_height = int(round(float(data.get("min_height", height))))
-        max_height = int(round(float(data.get("max_height", height))))
-    except (TypeError, ValueError):
-        camera_object_distance_cm = wanted_distance_cm = min_distance_cm = max_distance_cm = object_max_range_cm = 0.0
-        min_width = max_width = width
-        min_height = max_height = height
-    if camera_object_distance_cm <= 0 or wanted_distance_cm <= 0:
-        return jsonify({"error": "Enter distance from camera to object and wanted distance in cm."}), 400
-    distance_scale = camera_object_distance_cm / wanted_distance_cm
-    profile = {
-        "width": width, "height": height,
-        "min_width": max(2, min_width), "max_width": max(2, max_width),
-        "min_height": max(2, min_height), "max_height": max(2, max_height),
-        "bbox_x": bbox_x, "bbox_y": bbox_y,
-        "source_width": source_width, "source_height": source_height,
-        "target_width": target_width, "target_height": target_height,
-        "close_sample": close_sample, "far_sample": far_sample,
-        "camera_object_distance_cm": round(camera_object_distance_cm, 3),
-        "wanted_distance_cm": round(wanted_distance_cm, 3),
-        "distance_scale": round(distance_scale, 6),
-        "min_distance_cm": round(min_distance_cm, 3) if min_distance_cm > 0 else None,
-        "max_distance_cm": round(max_distance_cm, 3) if max_distance_cm > 0 else None,
-        "object_max_range_cm": round(object_max_range_cm, 3) if object_max_range_cm > 0 else None,
-        "brightness": round(max(0.0, min(1.0, brightness)), 6),
-        "background_categories": background_categories,
-        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    profiles = load_object_profiles()
-    existing_material = (profiles.get(class_name) or {}).get("material")
-    if existing_material is not None:
-        profile["material"] = existing_material
-    profiles[class_name] = profile
-    save_object_profiles(profiles)
-    return jsonify({"class_name": class_name, "profile": profile, "profiles": profiles})
 
 
 @app.get("/progress")
