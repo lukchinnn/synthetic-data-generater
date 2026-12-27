@@ -26,6 +26,16 @@ where ``B_seen`` is ``B`` optionally warped to imitate refraction. On a white
 backdrop W the camera records ``I = T * W`` for the clear body, so T is
 measured directly as ``I / W`` once W has been estimated for the frame.
 
+Measuring the layers (tools/transparent_matte.py)
+-------------------------------------------------
+* S: a dichotomous-segmentation model (ISNet) per frame, checked against a
+  majority vote over the same video (fixed camera + turntable).
+* W: the backdrop around the object, inpainted into the object area.
+* T: frame / W.
+* O: printed areas (colour shift or dense detail in T), plus the cap and label
+  as whole parts from a promptable segmentation model (SAM), because white
+  parts look exactly like the white backdrop.
+
 On-disk format (one set per extracted frame)
 --------------------------------------------
 * cut-out PNG (BGRA):  BGR = original frame, A = round(255 * S)
@@ -71,32 +81,27 @@ class MatteError(RuntimeError):
 
 @dataclass(frozen=True)
 class MatteParams:
-    """Tuning knobs for :func:`extract_matte`. All values are fractions (0..1)."""
+    """Tuning knobs for the matting step. All values are fractions (0..1)."""
 
-    # Minimum darkening relative to the backdrop for a pixel to count as part of
-    # the object outline. Clear plastic edges darken the backdrop by 30-70 %,
-    # the clear body by roughly 5-15 %, and camera noise by 1-3 %.
-    edge_threshold: float = 0.06
-    # Pixels whose colourfulness (max - min channel) exceeds this are treated as
-    # printed / solid parts. Raise it for tinted bottles (e.g. green glass).
-    opaque_chroma: float = 0.25
-    # Solid dark parts (e.g. a black cap) let less light through than this.
-    # Thin dark outline strokes are excluded by shape, not by this value.
-    opaque_darkness: float = 0.45
-    # Ignore detections smaller than this fraction of the frame.
-    min_area_fraction: float = 0.002
+    # Segmentation-model confidence (alpha) at which a pixel belongs to the object.
+    mask_threshold: float = 0.5
+    # Printed areas (label text, logos, coloured parts) shift the colour of the
+    # light relative to the backdrop by more than this ...
+    print_chroma: float = 0.12
+    # ... or contain fine detail (local contrast of the transmission map) above this.
+    print_texture: float = 0.02
 
     @classmethod
     def from_percent(
         cls,
-        edge_threshold_pct: float,
-        opaque_chroma_pct: float,
-        opaque_darkness_pct: float,
+        mask_threshold_pct: float,
+        print_chroma_pct: float,
+        print_texture_pct: float,
     ) -> "MatteParams":
         return cls(
-            edge_threshold=_clamp01(edge_threshold_pct / 100.0),
-            opaque_chroma=_clamp01(opaque_chroma_pct / 100.0),
-            opaque_darkness=_clamp01(opaque_darkness_pct / 100.0),
+            mask_threshold=_clamp01(mask_threshold_pct / 100.0),
+            print_chroma=_clamp01(print_chroma_pct / 100.0),
+            print_texture=_clamp01(print_texture_pct / 100.0),
         )
 
 
@@ -104,9 +109,10 @@ class MatteParams:
 class AugmentParams:
     """Per-object appearance randomisation applied while compositing.
 
-    A white backdrop cannot record reflections or refraction, so the synthetic
-    images would otherwise always show the same edge-darkened, distortion-free
-    look. These augmentations widen that look; set a value to 0 to disable it.
+    A white backdrop records how the plastic *blocks* light, but not how it
+    *reflects* it, and no refraction. Without help a clear body would almost
+    vanish on dark backgrounds, so these augmentations add the missing light;
+    set a value to 0 to disable it.
     """
 
     # Probability (0..1) of adding a soft specular streak along the object.
@@ -115,6 +121,10 @@ class AugmentParams:
     refraction: float = 0.015
     # Clarity variation: T is raised to exp(u), u ~ U(-v, v).
     clarity_variation: float = 0.3
+    # Maximum "edge light": outlines and ridges (where the plastic bends light)
+    # catch up to this share of full brightness, so the bottle stays visible on
+    # dark backgrounds the way real bottles do.
+    edge_light: float = 0.5
 
     @classmethod
     def from_percent(
@@ -122,17 +132,19 @@ class AugmentParams:
         highlight_pct: float,
         refraction_pct: float,
         clarity_variation_pct: float,
+        edge_light_pct: float = 50.0,
     ) -> "AugmentParams":
         return cls(
             highlight_chance=_clamp01(highlight_pct / 100.0),
             refraction=max(0.0, refraction_pct / 100.0),
             clarity_variation=max(0.0, clarity_variation_pct / 100.0),
+            edge_light=_clamp01(edge_light_pct / 100.0),
         )
 
 
 @dataclass
 class Matte:
-    """Result of :func:`extract_matte` for one frame (all arrays full-frame)."""
+    """Result of :func:`assemble_matte` for one frame (all arrays full-frame)."""
 
     silhouette: np.ndarray    # float32 H x W, 0..1
     opacity: np.ndarray       # float32 H x W, 0..1
@@ -171,183 +183,194 @@ def _remove_small_components(binary: np.ndarray, min_area: float) -> np.ndarray:
     return np.where(keep[labels], 255, 0).astype(np.uint8)
 
 
-def _darkening(image: np.ndarray, backdrop: np.ndarray) -> np.ndarray:
-    """Largest per-channel relative darkening (backdrop - image) / backdrop, in 0..1."""
-    relative = (backdrop - image) / np.maximum(backdrop, 1.0)
-    return np.clip(relative.max(axis=2), 0.0, 1.0)
+def _object_width(silhouette: np.ndarray) -> int:
+    """Width of an upright object (shorter side of the silhouette's box), in pixels."""
+    _, _, box_w, box_h = cv2.boundingRect(silhouette)
+    return max(1, min(box_w, box_h))
 
 
-# ── Backdrop estimation ───────────────────────────────────────────────────────
+# ── Silhouette (whole object) ─────────────────────────────────────────────────
+#
+# Clear plastic on a bright backdrop has faint, broken outlines and a white cap
+# is white-on-white, so the silhouette comes from a dichotomous-segmentation
+# model (ISNet, run by tools/transparent_matte.py). With a fixed camera and a
+# turntable the object stays in place, so a per-video majority vote of the
+# model's masks removes the occasional frame where it also grabs the turntable.
 
-def _fit_backdrop_surface(small: np.ndarray, threshold: float, degree: int = 3) -> np.ndarray:
-    """Robust smooth-surface fit of the backdrop (handles vignetting / light falloff).
+def object_mask(alpha: np.ndarray, threshold: float, gate: np.ndarray | None = None) -> np.ndarray:
+    """Binary (uint8 0/255) object mask from a segmentation alpha (uint8 0..255).
 
-    A cubic polynomial in x, y is fitted to the image; pixels clearly darker than
-    the current fit (the object) are excluded and the fit is repeated until the
-    set of backdrop pixels stops changing.
+    Pixels at or above ``threshold`` (optionally only inside ``gate``) are kept;
+    the largest connected region is returned with its holes filled.
     """
-    h, w = small.shape[:2]
-    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
-    xs = xs / max(1, w - 1) * 2.0 - 1.0
-    ys = ys / max(1, h - 1) * 2.0 - 1.0
-    terms = [
-        (xs ** i) * (ys ** j)
-        for i in range(degree + 1)
-        for j in range(degree + 1 - i)
-    ]
-    design = np.stack([t.ravel() for t in terms], axis=1).astype(np.float64)
-    luminance = small.mean(axis=2).ravel().astype(np.float64)
-
-    keep = np.ones(luminance.shape[0], dtype=bool)
-    for _ in range(8):
-        coef, *_ = np.linalg.lstsq(design[keep], luminance[keep], rcond=None)
-        fit = design @ coef
-        residual = luminance - fit
-        spread = 1.4826 * np.median(np.abs(residual[keep] - np.median(residual[keep])))
-        tolerance = np.maximum(2.5 * spread, 0.5 * threshold * np.maximum(fit, 1.0))
-        new_keep = residual > -tolerance
-        if new_keep.mean() < 0.15:
-            raise MatteError(
-                "Could not find the white backdrop (less than 15% of the frame looks like "
-                "backdrop). The backdrop must fill the frame around the object."
-            )
-        if np.array_equal(new_keep, keep):
-            break
-        keep = new_keep
-
-    channels = []
-    for c in range(3):
-        values = small[:, :, c].ravel().astype(np.float64)
-        coef, *_ = np.linalg.lstsq(design[keep], values[keep], rcond=None)
-        channels.append((design @ coef).reshape(h, w))
-    return np.clip(np.stack(channels, axis=2), 1.0, 255.0).astype(np.float32)
+    binary = alpha >= max(1, int(round(threshold * 255)))
+    if gate is not None:
+        binary &= gate > 0
+    binary = binary.astype(np.uint8) * 255
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if count <= 1:
+        raise MatteError("The segmentation model found no object in this frame.")
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return _fill_holes(np.where(labels == best, 255, 0).astype(np.uint8))
 
 
-def estimate_backdrop(frame: np.ndarray, threshold: float, work_side: int = 256) -> np.ndarray:
+def mask_iou(first: np.ndarray, second: np.ndarray) -> float:
+    a, b = first > 0, second > 0
+    union = int(np.count_nonzero(a | b))
+    return int(np.count_nonzero(a & b)) / union if union else 0.0
+
+
+def consensus_gate(votes: np.ndarray, count: int, margin_fraction: float = 0.015) -> np.ndarray:
+    """Majority-vote mask of ``count`` frames (``votes`` = per-pixel count of frames
+    that marked the pixel), grown by a margin (fraction of the frame height) to
+    allow for small wobble. Returns uint8 0/255."""
+    majority = np.where(votes.astype(np.int64) * 2 > count, 255, 0).astype(np.uint8)
+    return cv2.dilate(majority, _ellipse(_odd(margin_fraction * majority.shape[0])))
+
+
+# ── Backdrop and transmission ─────────────────────────────────────────────────
+
+def estimate_backdrop(frame: np.ndarray, silhouette: np.ndarray, work_side: int = 480) -> np.ndarray:
     """Estimate the empty white backdrop W behind the object (float32 BGR, 0..255).
 
-    1. A robust smooth-surface fit gives a first backdrop that ignores the object.
-    2. Everything darker than that surface by more than ``threshold`` (with its
-       enclosed interior and a safety margin) is treated as object.
-    3. The object area is filled from the surrounding real backdrop pixels with
-       Telea inpainting, so W follows local shading the polynomial cannot model.
+    The object area (plus a margin) is filled in from the surrounding backdrop
+    with Telea inpainting at reduced resolution, then smoothed, so W follows the
+    real lighting gradient and vignetting around the object.
     """
     h, w = frame.shape[:2]
     scale = min(1.0, work_side / max(h, w))
     sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
-    small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
-
-    surface = _fit_backdrop_surface(small, threshold)
-    coarse = (_darkening(small, surface) > threshold).astype(np.uint8) * 255
-    coarse = cv2.morphologyEx(coarse, cv2.MORPH_CLOSE, _ellipse(_odd(0.03 * min(sw, sh))))
-    coarse = _fill_holes(coarse)
-    coarse = cv2.dilate(coarse, _ellipse(_odd(0.04 * min(sw, sh))))
-    if cv2.countNonZero(coarse) > 0.85 * sw * sh:
+    small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+    hole = cv2.dilate(silhouette, _ellipse(_odd(0.02 * min(h, w))))
+    hole = cv2.resize(hole, (sw, sh), interpolation=cv2.INTER_NEAREST)
+    if cv2.countNonZero(hole) > 0.85 * sw * sh:
         raise MatteError(
-            "The object (or dark surroundings) covers more than 85% of the frame, so the "
-            "white backdrop cannot be measured. Film with more backdrop around the object."
+            "The object covers more than 85% of the frame, so the white backdrop "
+            "cannot be measured. Film with more backdrop around the object."
         )
-
     small_u8 = np.clip(np.rint(small), 0, 255).astype(np.uint8)
-    filled = cv2.inpaint(small_u8, coarse, 3, cv2.INPAINT_TELEA).astype(np.float32)
-    filled = cv2.GaussianBlur(filled, (0, 0), sigmaX=max(1.0, min(sw, sh) / 100.0))
+    filled = cv2.inpaint(small_u8, hole, 3, cv2.INPAINT_TELEA).astype(np.float32)
+    filled = cv2.GaussianBlur(filled, (0, 0), sigmaX=max(1.0, min(sw, sh) / 90.0))
     backdrop = cv2.resize(filled, (w, h), interpolation=cv2.INTER_LINEAR)
     return np.maximum(backdrop, 1.0)
 
 
-# ── Matte extraction ──────────────────────────────────────────────────────────
-
-def _silhouette(darkening: np.ndarray, params: MatteParams) -> np.ndarray:
-    """Binary (uint8 0/255) mask of the whole object, transparent body included.
-
-    The clear body barely darkens the backdrop, but its outline does. The outline
-    is thresholded, closed, reduced to the largest connected component and
-    filled. If the outline is not closed (fill covers far less than the convex
-    hull), the hull is used instead: it keeps the true extent for the YOLO box,
-    and the extra hull pixels are plain backdrop (T close to 1), so they
-    composite as see-through.
-    """
-    h, w = darkening.shape
-    min_dim = min(h, w)
-    smoothed = cv2.GaussianBlur(darkening, (0, 0), sigmaX=1.0)
-    binary = (smoothed > params.edge_threshold).astype(np.uint8) * 255
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, _ellipse(_odd(0.015 * min_dim)))
-
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    if count <= 1:
-        raise MatteError("No object found: nothing is darker than the backdrop.")
-    areas = stats[1:, cv2.CC_STAT_AREA]
-    best = 1 + int(np.argmax(areas))
-    if areas.max() < params.min_area_fraction * h * w:
-        raise MatteError("No object found: the largest detection is too small.")
-    main = np.where(labels == best, 255, 0).astype(np.uint8)
-
-    filled = _fill_holes(main)
-    hull = np.zeros_like(main)
-    cv2.fillConvexPoly(hull, cv2.convexHull(cv2.findNonZero(main)), 255)
-    if cv2.countNonZero(filled) < 0.6 * cv2.countNonZero(hull):
-        filled = hull
-    return filled
-
-
-def _solid_parts(
-    frame: np.ndarray,
-    transmission: np.ndarray,
-    silhouette: np.ndarray,
-    params: MatteParams,
-) -> np.ndarray:
-    """Binary (uint8 0/255) mask of the opaque parts (cap, label) inside the silhouette.
-
-    Two cues, both measured against the backdrop:
-    * colour: printed labels and coloured caps are colourful; clear plastic is not;
-    * darkness: solid dark parts block most light. Thin dark outline strokes also
-      block light, so the darkness cue is opened with a kernel wider than a
-      stroke but narrower than a cap.
-    Enclosed holes (e.g. white lettering on a coloured label) are filled.
-    """
-    _, _, box_w, box_h = cv2.boundingRect(silhouette)
-    thickness = max(1, min(box_w, box_h))  # object width for an upright bottle
-    inside = cv2.erode(silhouette, _ellipse(3)) > 0
-
-    chroma = (frame.max(axis=2) - frame.min(axis=2)) / 255.0
-    colored = ((chroma > params.opaque_chroma) & inside).astype(np.uint8) * 255
-    colored = cv2.morphologyEx(colored, cv2.MORPH_OPEN, _ellipse(3))
-
-    dark = ((transmission.mean(axis=2) < params.opaque_darkness) & inside).astype(np.uint8) * 255
-    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, _ellipse(_odd(0.08 * thickness)))
-
-    solid = cv2.bitwise_or(colored, dark)
-    solid = cv2.morphologyEx(solid, cv2.MORPH_CLOSE, _ellipse(_odd(0.03 * thickness)))
-    solid = _remove_small_components(solid, 0.005 * cv2.countNonZero(silhouette))
-    solid = _fill_holes(solid)
-    return cv2.bitwise_and(solid, silhouette)
-
-
-def extract_matte(frame: np.ndarray, params: MatteParams | None = None) -> Matte:
-    """Compute silhouette, opacity and transmission for one BGR uint8 frame.
-
-    Raises :class:`MatteError` when no object or no usable backdrop is found.
-    """
-    params = params or MatteParams()
-    if frame.ndim != 3 or frame.shape[2] != 3:
-        raise ValueError("extract_matte expects a 3-channel BGR image.")
+def measure_transmission(frame: np.ndarray, silhouette: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(backdrop, transmission) for a BGR frame: T = frame / backdrop, clipped to 0..1."""
     image = frame.astype(np.float32)
+    backdrop = estimate_backdrop(image, silhouette)
+    return backdrop, np.clip(image / backdrop, 0.0, 1.0)
 
-    backdrop = estimate_backdrop(image, params.edge_threshold)
-    darkening = _darkening(image, backdrop)
-    silhouette_u8 = _silhouette(darkening, params)
-    transmission = np.clip(image / backdrop, 0.0, 1.0)
-    solid_u8 = _solid_parts(image, transmission, silhouette_u8, params)
 
-    silhouette = cv2.GaussianBlur(silhouette_u8.astype(np.float32) / 255.0, (0, 0), sigmaX=0.7)
-    opacity = cv2.GaussianBlur(solid_u8.astype(np.float32) / 255.0, (0, 0), sigmaX=1.0)
-    opacity = np.minimum(opacity, silhouette)
+# ── Solid parts (cap, label) ──────────────────────────────────────────────────
+#
+# Clear plastic passes the backdrop's light almost unchanged: the same colour,
+# smooth apart from thin outline strokes and droplets. Print shifts the colour
+# and adds dense fine detail, which finds the label's printed area. Plain white
+# parts (a white cap, the white background of a label) look like the backdrop,
+# so tools/transparent_matte.py asks a promptable segmentation model (SAM) for
+# the whole part, using the prompt points computed below.
+
+def print_regions(transmission: np.ndarray, silhouette: np.ndarray, params: MatteParams) -> np.ndarray:
+    """Filled uint8 0/255 mask of printed / coloured areas inside the silhouette."""
+    width = _object_width(silhouette)
+    luminance = transmission.mean(axis=2)
+    chroma = transmission.max(axis=2) - transmission.min(axis=2)
+    detail = np.abs(cv2.Laplacian(cv2.GaussianBlur(luminance, (0, 0), 1.0), cv2.CV_32F))
+    detail = cv2.GaussianBlur(detail, (0, 0), 0.006 * width + 1.0)
+    # Stay clear of the outline, which is always dark and detailed.
+    inner = cv2.erode(silhouette, _ellipse(_odd(0.04 * width))) > 0
+    evidence = ((chroma > params.print_chroma) | (detail > params.print_texture)) & inner
+    evidence = evidence.astype(np.uint8) * 255
+    evidence = cv2.morphologyEx(evidence, cv2.MORPH_CLOSE, _ellipse(_odd(0.06 * width)))
+    evidence = cv2.morphologyEx(evidence, cv2.MORPH_OPEN, _ellipse(_odd(0.03 * width)))
+    evidence = _remove_small_components(evidence, 0.02 * cv2.countNonZero(silhouette))
+    return cv2.bitwise_and(_fill_holes(evidence), silhouette)
+
+
+def cap_prompt(silhouette: np.ndarray) -> tuple[int, int]:
+    """Point just below the top of the silhouette, centred on it (where a cap sits)."""
+    _, y, _, h = cv2.boundingRect(silhouette)
+    row_y = y + max(1, int(round(0.03 * h)))
+    xs = np.flatnonzero(silhouette[row_y])
+    if xs.size == 0:
+        xs = np.flatnonzero(silhouette.any(axis=0))
+    return int(round(xs.mean())), int(row_y)
+
+
+def print_prompts(print_mask: np.ndarray, silhouette: np.ndarray, count: int = 3) -> list[tuple[int, int]]:
+    """Up to ``count`` well-separated points in the densest printed areas."""
+    if cv2.countNonZero(print_mask) == 0:
+        return []
+    width = _object_width(silhouette)
+    density = cv2.GaussianBlur((print_mask > 0).astype(np.float32), (0, 0), 0.08 * width)
+    density[print_mask == 0] = 0.0
+    points: list[tuple[int, int]] = []
+    min_distance = 0.25 * width
+    for _ in range(count):
+        y, x = np.unravel_index(int(np.argmax(density)), density.shape)
+        if density[y, x] <= 0:
+            break
+        points.append((int(x), int(y)))
+        cv2.circle(density, (int(x), int(y)), int(min_distance), 0.0, thickness=-1)
+    return points
+
+
+def accept_part(part: np.ndarray, silhouette: np.ndarray, max_fraction: float) -> np.ndarray | None:
+    """A segmented part restricted to the silhouette (uint8 0/255), or None when it
+    is empty or too large to be a part (the model returned the whole object)."""
+    clipped = np.where((part > 0) & (silhouette > 0), 255, 0).astype(np.uint8)
+    area = cv2.countNonZero(clipped)
+    if area == 0 or area > max_fraction * cv2.countNonZero(silhouette):
+        return None
+    return clipped
+
+
+def plausible_cap(part: np.ndarray, silhouette: np.ndarray) -> bool:
+    """A cap starts at the top of the object and is short."""
+    _, sy, _, sh = cv2.boundingRect(silhouette)
+    _, py, _, ph = cv2.boundingRect(part)
+    return py <= sy + 0.1 * sh and ph <= 0.2 * sh
+
+
+def supported_by_print(part: np.ndarray, printed: np.ndarray, min_share: float = 0.5) -> bool:
+    """A label found from a print prompt must mostly overlap the detected print.
+
+    Guards against the segmentation model returning a large stretch of clear
+    plastic, which would then be pasted as solid (milky) material.
+    """
+    width = _object_width(printed) if cv2.countNonZero(printed) else 1
+    support = cv2.dilate(printed, _ellipse(_odd(0.05 * width)))
+    area = cv2.countNonZero(part)
+    return area > 0 and cv2.countNonZero(cv2.bitwise_and(part, support)) >= min_share * area
+
+
+# ── Assembling the layers ─────────────────────────────────────────────────────
+
+def assemble_matte(
+    alpha: np.ndarray,
+    silhouette: np.ndarray,
+    solid: np.ndarray,
+    backdrop: np.ndarray,
+    transmission: np.ndarray,
+) -> Matte:
+    """Combine the measured pieces into soft layers.
+
+    The silhouette edge takes the model's soft alpha (anti-aliased outline);
+    the interior is fully covered. Solid parts get a slightly feathered edge.
+    """
+    inside = cv2.erode(silhouette, _ellipse(3)) > 0
+    near = cv2.dilate(silhouette, _ellipse(5)) > 0
+    coverage = np.where(near, alpha.astype(np.float32) / 255.0, 0.0)
+    coverage[inside] = 1.0
+    opacity = cv2.GaussianBlur((solid > 0).astype(np.float32), (0, 0), sigmaX=1.0)
+    opacity = np.minimum(opacity, coverage)
     return Matte(
-        silhouette=np.clip(silhouette, 0.0, 1.0),
-        opacity=np.clip(opacity, 0.0, 1.0),
+        silhouette=np.clip(coverage, 0.0, 1.0).astype(np.float32),
+        opacity=np.clip(opacity, 0.0, 1.0).astype(np.float32),
         transmission=transmission.astype(np.float32),
         backdrop=backdrop,
-        bbox=tuple(int(v) for v in cv2.boundingRect(silhouette_u8)),
+        bbox=tuple(int(v) for v in cv2.boundingRect((coverage > 0).astype(np.uint8))),
     )
 
 
@@ -520,6 +543,7 @@ def paste_layers(
         amplitude = rng.uniform(0.3, 1.0) * augment.refraction * min(width, height)
         if amplitude >= 0.25:
             flow_args = (amplitude, rng.getrandbits(32))
+    edge_light = rng.uniform(0.0, augment.edge_light) if augment.edge_light > 0 else 0.0
 
     if isinstance(layers, np.ndarray):
         stack = torch.from_numpy(np.ascontiguousarray(layers)).permute(2, 0, 1)
@@ -541,6 +565,10 @@ def paste_layers(
     if highlight_args is not None:
         full = torch.from_numpy(_highlight(height, width, *highlight_args)).to(device)
         highlight = full[region]
+    if edge_light > 0:
+        # Where the plastic bends light away (outline, ridges) it also reflects it.
+        rim = edge_light * (1.0 - crop[LAYER_TRANSMISSION].mean(dim=0, keepdim=True))
+        highlight = rim if highlight is None else highlight + rim
     flow = None
     if flow_args is not None:
         full = torch.from_numpy(_refraction_flow(height, width, *flow_args)).to(device)

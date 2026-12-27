@@ -23,6 +23,7 @@ class BottleFrame:
     frame: np.ndarray         # uint8 BGR
     silhouette: np.ndarray    # float32 0..1 coverage
     solid: np.ndarray         # bool, cap + label
+    cap: np.ndarray           # bool, cap only
     transmission: np.ndarray  # float32 BGR 0..1 (inside the bottle)
     backdrop: np.ndarray      # float32 BGR 0..255 (shadow included)
 
@@ -127,6 +128,7 @@ def render_bottle(
         frame=frame_u8,
         silhouette=silhouette,
         solid=(opacity > 0.5) & (silhouette > 0.5),
+        cap=(cap > 0.5) & (silhouette > 0.5),
         transmission=np.where(silhouette[..., None] > 0, t, 1.0).astype(np.float32),
         backdrop=backdrop,
     )

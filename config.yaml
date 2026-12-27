@@ -6,37 +6,42 @@ phase0:
 phase1:
   expected_images_per_class: 108
   min_backgrounds_per_category: 15
-  transparent_edge_threshold_pct: 6
-  transparent_opaque_chroma_pct: 25
-  transparent_opaque_darkness_pct: 45
+  transparent_mask_threshold_pct: 50
+  transparent_print_chroma_pct: 12
+  transparent_print_texture_pct: 2
 phase2:
   balance_classes: 'true'
-  blur_max_pct: 0
+  bg_hsv_jitter: 'false'
+  blur_max_pct: 2
   brightness_variation_pct: 10
   contrast_variation_pct: 20
   grid_cols: 3
   grid_rows: 3
-  hflip_pct: 50
-  max_objects_per_image: 15
+  hflip_pct: 0
+  max_objects_per_image: 5
+  min_objects_per_image: 1
+  object_size_max_pct: 50
+  object_size_min_pct: 10
   out_of_frame_pct: 10
   output_resolution:
   - '1280'
   - '720'
-  overlap_threshold_pct: 20
+  overlap_threshold_pct: 30
   placement_mode: random
   position_grid_cols: 6
   position_grid_rows: 6
-  rotate_max_deg: 15
+  rotate_max_deg: 5
   scale_max: 1
   scale_min: 0.1
   start_idx: 0
   sweep_reference_px: 200
   test_pct: 0
-  train_pct: 60
-  val_pct: 40
+  train_pct: 80
+  transparent_clarity_variation_pct: 30
+  transparent_edge_light_pct: 100
   transparent_highlight_pct: 50
   transparent_refraction_pct: 1.5
-  transparent_clarity_variation_pct: 30
+  val_pct: 20
 phase3:
   batch: 8
   cls_loss_acceptable: 0.2
@@ -44,7 +49,7 @@ phase3:
   device: '0'
   epochs: 50
   imgsz: 1280
-  model: models/yolov8s.pt
+  model: models/yolo11n.pt
   name: train
   patience: 10
   project: runs/detect
